@@ -366,12 +366,12 @@ def run_interactive_session(
     detail_parts: list[str] = []
     chronological_turns: list[dict[str, Any]] = []
     faq_lookups_collected: list[dict[str, Any]] = []
-    preview_rag_escalated = False
+    max_clarifications = 3
 
     current_turn_text = (initial_free_text or "").strip() or None
     if chosen_dtmf in {"1", "3"}:
         call_outcome = "confirmed" if chosen_dtmf == "1" else "reschedule_requested"
-        for _ in range(3):
+        for turn_index in range(max_clarifications + 1):
             if current_turn_text:
                 chronological_turns.append(
                     {
@@ -417,6 +417,11 @@ def run_interactive_session(
                 and not turn_ext.get("slot_is_ambiguous")
             )
 
+            # Keep action-bearing turns even if a question on the same turn is unanswered.
+            if current_turn_text and not is_faq_only_turn:
+                detail_parts.append(current_turn_text)
+            if turn_ext.get("safety_hazard") or turn_ext.get("do_not_call"):
+                break
             if turn_question:
                 try:
                     faq_res = retriever.answer_question(
@@ -438,9 +443,11 @@ def run_interactive_session(
                         ),
                         "escalated": True,
                     }
-                    preview_rag_escalated = True
                     console.print(f"[yellow]FAQ lookup error ({type(exc).__name__}); escalating to human.[/yellow]")
                 faq_lookups_collected.append(faq_dict)
+                if faq_dict["escalated"]:
+                    # The decision node supplies the escalation reply exactly once.
+                    break
                 console.print(f"Agent (FAQ): {faq_dict['answer']}")
                 chronological_turns.append(
                     {
@@ -450,16 +457,10 @@ def run_interactive_session(
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                     }
                 )
-                if faq_dict["escalated"]:
-                    preview_rag_escalated = True
-                    if current_turn_text and not detail_parts:
-                        detail_parts.append(current_turn_text)
-                    break
 
-            if current_turn_text and not is_faq_only_turn:
-                detail_parts.append(current_turn_text)
-
-            combined_details = ". ".join(detail_parts) if detail_parts else None
+            if turn_index == max_clarifications:
+                break
+            combined_details = "\n".join(detail_parts) if detail_parts else None
             preview = run_detail_agent(
                 {
                     "run_id": run_id,
@@ -502,7 +503,7 @@ def run_interactive_session(
                 break
             current_turn_text = extra
 
-    final_free_text = ". ".join(detail_parts) if detail_parts else None
+    final_free_text = "\n".join(detail_parts) if detail_parts else None
     graph = build_workflow(
         schedule_store=schedule_store,
         log_store=log_store,
@@ -518,34 +519,13 @@ def run_interactive_session(
         dtmf_inputs=dtmf_inputs,
         free_text_reply=final_free_text,
     )
-    if preview_rag_escalated and not final_free_text:
-        init_state["free_text_reply"] = initial_free_text
-    out = graph.invoke(init_state)
-
-    # Rebuild transcript in true chronological order (calling -> FAQ/clarification turns -> final reply)
-    # and store answered FAQ lookups in the single saved MongoDB session.
-    if chronological_turns:
-        base_turns = list(out.get("transcript") or [])
-        calling_prefix = [t for t in base_turns[:3]]
-        final_tail = [base_turns[-1]] if len(base_turns) > 3 and base_turns[-1].get("role") == "agent" else []
-        merged = [
-            {**t, "turn": idx}
-            for idx, t in enumerate(
-                calling_prefix + chronological_turns + final_tail,
-                start=1,
-            )
-        ]
-        out["transcript"] = merged
-        if faq_lookups_collected and not out.get("rag_lookups"):
-            out["rag_lookups"] = faq_lookups_collected
-        session_id = f"SES-{run_id}-{visit['visit_id']}"
-        saved = log_store.find_session(session_id) if log_store is not None else None
-        if saved is not None:
-            saved["transcript"] = merged
-            if faq_lookups_collected and not saved.get("rag_lookups"):
-                saved["rag_lookups"] = faq_lookups_collected
-            log_store.save_call_session(saved)
-    return out
+    init_state["interactive_turns"] = chronological_turns
+    init_state["rag_lookups"] = faq_lookups_collected
+    if faq_lookups_collected:
+        last_lookup = faq_lookups_collected[-1]
+        init_state["rag_escalated"] = last_lookup["escalated"]
+        init_state["rag_answer"] = last_lookup["answer"]
+    return graph.invoke(init_state)
 
 
 def _cmd_simulate(args: argparse.Namespace) -> int:

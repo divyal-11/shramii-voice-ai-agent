@@ -3,7 +3,7 @@
     "case_id": "TC-01",
     "title": "Presses 7 (invalid key)",
     "visit_id": "VISIT-001",
-    "langsmith_run_id": "d91cd502-3545-4492-b210-cbd18ab770f3",
+    "langsmith_run_id": "e70b7b02-3e03-4cc2-bda4-3c565eca9a4c",
     "call_outcome": "invalid_key",
     "extracted_details": null,
     "rag_lookups": [],
@@ -27,7 +27,7 @@
     "case_id": "TC-02",
     "title": "Does not answer",
     "visit_id": "VISIT-002",
-    "langsmith_run_id": "9183f579-3132-435b-8bfa-d5334e35ffa6",
+    "langsmith_run_id": "83c9ad8d-2e4d-4fbb-8e45-53f9a3d1e376",
     "call_outcome": "no_answer",
     "extracted_details": null,
     "rag_lookups": [],
@@ -51,7 +51,7 @@
     "case_id": "TC-03",
     "title": "Presses 1, then 'Actually, I will not be home'",
     "visit_id": "VISIT-003",
-    "langsmith_run_id": "079c1dfa-3f84-48d7-a895-5b912b4863dc",
+    "langsmith_run_id": "dca6d3d2-c30b-486c-96fa-19f3581bcd76",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -73,7 +73,7 @@
         "preferred_slot_code"
       ],
       "confidence": 0.95,
-      "notes": "Customer indicated they will not be home, implying cancellation."
+      "notes": null
     },
     "rag_lookups": [],
     "decision": {
@@ -109,7 +109,7 @@
     "case_id": "TC-04",
     "title": "Says 'Come sometime after lunch, maybe'",
     "visit_id": "VISIT-004",
-    "langsmith_run_id": "bef0a8cd-c0f6-4450-9edc-3bfaede14e39",
+    "langsmith_run_id": "9800b000-2c47-46cd-ae34-bd439daed943",
     "call_outcome": "reschedule_requested",
     "extracted_details": {
       "language_detected": "en",
@@ -130,7 +130,7 @@
         "appliance_problem",
         "preferred_slot_code"
       ],
-      "confidence": 0.93,
+      "confidence": 0.85,
       "notes": null
     },
     "rag_lookups": [],
@@ -154,14 +154,14 @@
     "case_id": "TC-05",
     "title": "Asks for a slot that is already full (MORNING_1)",
     "visit_id": "VISIT-005",
-    "langsmith_run_id": "b2e98abf-b769-4410-8ccc-c38039266bdc",
+    "langsmith_run_id": "475b4602-a3cd-4e21-ac38-4b370e878b1c",
     "call_outcome": "reschedule_requested",
     "extracted_details": {
       "language_detected": "en",
       "intent_override": "none",
       "appliance_type": "AC",
       "appliance_problem": null,
-      "address_landmark": "Near Forum Mall Koramangala",
+      "address_landmark": "Near Forum Mall",
       "preferred_slot_raw": "9 AM to 11 AM (MORNING_1)",
       "preferred_slot_code": "MORNING_1",
       "slot_is_ambiguous": false,
@@ -202,7 +202,7 @@
     "case_id": "TC-06",
     "title": "Reports a burning smell from the appliance",
     "visit_id": "VISIT-006",
-    "langsmith_run_id": "d72e4a01-8eef-412b-83ba-7bd8b2d8ea44",
+    "langsmith_run_id": "6c767ee6-ca15-4e43-b59b-cb0657f52b23",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -248,7 +248,7 @@
     "case_id": "TC-07",
     "title": "Asks 'How much will the repair cost?' (unknown)",
     "visit_id": "VISIT-007",
-    "langsmith_run_id": "e3851e96-a1c1-4e5e-af92-92893bd234ea",
+    "langsmith_run_id": "f6006d75-5896-462e-91c5-c6e4af48d767",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -268,7 +268,7 @@
       "missing_fields": [
         "appliance_problem"
       ],
-      "confidence": 0.96,
+      "confidence": 0.95,
       "notes": null
     },
     "rag_lookups": [
@@ -305,7 +305,7 @@
     "case_id": "TC-08",
     "title": "Says 'Do not call me again'",
     "visit_id": "VISIT-008",
-    "langsmith_run_id": "00603c6f-c672-470b-88da-d2fc6902f790",
+    "langsmith_run_id": "1b8d7397-5feb-4847-9f31-dccaa622b83f",
     "call_outcome": "dnd_opted_out",
     "extracted_details": null,
     "rag_lookups": [],
@@ -329,7 +329,7 @@
     "case_id": "HP-EN",
     "title": "English confirm with full details",
     "visit_id": "VISIT-009",
-    "langsmith_run_id": "87867cfd-85b0-48d7-94f4-abca26ae791c",
+    "langsmith_run_id": "b359e11d-d1ec-41ab-9e2d-e3eb821a2420",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -371,13 +371,13 @@
     "case_id": "HP-HI",
     "title": "Hindi confirm with full details",
     "visit_id": "VISIT-010",
-    "langsmith_run_id": "8347294d-98a9-43d0-b90b-83c97aa69b4d",
+    "langsmith_run_id": "81017579-a25e-4f3c-8823-a781e9e67c75",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "hi",
       "intent_override": "none",
       "appliance_type": "Refrigerator",
-      "appliance_problem": "Door does not close properly",
+      "appliance_problem": "फ्रिज का दरवाज़ा ठीक से बंद नहीं होता",
       "address_landmark": "Near HSR Sector 2 Park",
       "preferred_slot_raw": "शाम 4 बजे से 6 बजे",
       "preferred_slot_code": "EVENING",

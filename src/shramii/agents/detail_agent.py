@@ -76,7 +76,7 @@ _DND_PATTERNS = re.compile(
     r"do\s+not\s+call(?:\s+me)?\s+again"
     r"|don'?t\s+call(?:\s+me)?\s+again"
     r"|stop\s+calling|never\s+call|remove\s+my\s+number|unsubscribe|opt\s*out"
-    r"|\b(?:do\s+not|don'?t)\s+call\b(?!\s+(?:before|after|until|till|between|at|in|during|today|right\s+now|on|this))"
+    r"|\b(?:do\s+not|don'?t)\s+call\b(?!\s+(?:me\s+)?(?:before|after|until|till|between|at|in|during|today|tomorrow|tonight|right\s+now|on|this|next|for)\b)"
     r"|call\s+mat\s+(?:karo|karna|kariye|kijiye)|dobara\s+call\s+mat|phone\s+mat\s+(?:karo|karna|kariye|kijiye)"
     r"|कॉल\s+मत\s+(?:कर|कीज)|दोबारा\s+कॉल\s+(?:न|मत)|मुझे\s+कॉल\s+मत\s+(?:कर|कीज)|फ़ोन\s+मत\s+(?:कर|कीज)"
     r")",
@@ -164,11 +164,17 @@ def detect_language(text: str) -> LanguageCode:
     return LanguageCode.EN
 
 
+def _negated(text: str, start: int) -> bool:
+    # Negation stops at a contrast or clause boundary ("no smoke but sparks").
+    clause = re.split(r"[,.;!?।\n]|\b(?:but|however|yet|lekin|magar)\b|लेकिन|परंतु|मगर",
+                      text[:start], flags=re.IGNORECASE)[-1]
+    return bool(_NEGATION_PREFIX.search(clause))
+
+
 def _has_unnegated_match(pattern: re.Pattern[str] | str, text: str) -> bool:
     compiled = re.compile(pattern, re.IGNORECASE) if isinstance(pattern, str) else pattern
     for m in compiled.finditer(text):
-        prefix = text[max(0, m.start() - 25) : m.start()]
-        if not _NEGATION_PREFIX.search(prefix):
+        if not _negated(text, m.start()):
             return True
     return False
 
@@ -194,11 +200,48 @@ def _detect_safety_keywords(text: str) -> list[str]:
     return hits
 
 
-def _detect_exact_slot(text: str) -> SlotCode | None:
-    for code, pattern in _SLOT_EXACT_PATTERNS:
-        if re.search(pattern, text, re.IGNORECASE):
-            return code
-    return None
+def _slot_request(text: str) -> tuple[SlotCode | None, bool]:
+    # Scan left to right. Consume a full range so its end isn't a second request.
+    normalized = re.sub(r"(?<=\d)\s*से\s*(?=\d)", " to ", text)
+    for clause in reversed(re.split(r"[.!?।\n]+", normalized)):
+        if _AMBIGUOUS_TIME_PATTERNS.search(clause):
+            return None, True
+        matches = sorted(
+            (m.start(), -m.end(), code)
+            for code, pattern in _SLOT_EXACT_PATTERNS
+            for m in re.finditer(pattern, clause, re.IGNORECASE)
+        )
+        chosen = None
+        end = 0
+        for start, neg_end, code in matches:
+            if start < end:
+                continue
+            end = -neg_end
+            if _negated(clause, start) or re.match(
+                r"\s+(?:is\s+)?(?:not possible|unavailable|doesn't work)", clause[end:], re.I
+            ):
+                continue
+            chosen = code
+        if chosen or matches:
+            return chosen, chosen is None
+    return None, False
+
+
+def _latest_intent(text: str, slot: SlotCode | None) -> IntentOverride:
+    explicit = [
+        (m.start(), intent)
+        for pattern, intent in (
+            (_RESCHEDULE_EXPLICIT_PATTERNS, IntentOverride.RESCHEDULE),
+            (re.compile(r"\bcancel\b|रद्द\s+कर", re.I), IntentOverride.CANCEL),
+        )
+        for m in pattern.finditer(text)
+        if not _negated(text, m.start())
+    ]
+    if explicit:
+        return max(explicit, key=lambda pair: pair[0])[1]
+    if _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, text):
+        return IntentOverride.RESCHEDULE if slot else IntentOverride.CANCEL
+    return IntentOverride.NONE
 
 
 _PROBLEM_HINT_PATTERNS = re.compile(
@@ -220,10 +263,8 @@ def _heuristic_extract(
     language = detect_language(text)
     safety_hits = _detect_safety_keywords(text)
     is_dnd = is_dnd_request(text)
-    is_explicit_reschedule = _has_unnegated_match(_RESCHEDULE_EXPLICIT_PATTERNS, text)
-    is_cancel = (not is_explicit_reschedule) and _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, text)
-    is_ambiguous = bool(_AMBIGUOUS_TIME_PATTERNS.search(text))
-    exact_slot = None if is_ambiguous else _detect_exact_slot(text)
+    exact_slot, is_ambiguous = _slot_request(text)
+    intent = _latest_intent(text, exact_slot)
 
     appliance = fallback_appliance
     for label, pattern in _APPLIANCE_PATTERNS:
@@ -231,14 +272,9 @@ def _heuristic_extract(
             appliance = label
             break
 
-    intent = IntentOverride.NONE
     if is_dnd:
         intent = IntentOverride.DND
-    elif is_explicit_reschedule:
-        intent = IntentOverride.RESCHEDULE
-    elif is_cancel:
-        intent = IntentOverride.CANCEL
-    elif exact_slot or is_ambiguous:
+    elif intent == IntentOverride.NONE and (exact_slot or is_ambiguous):
         intent = IntentOverride.RESCHEDULE
 
     question = text.strip() if _QUESTION_PATTERNS.search(text) else None
@@ -314,28 +350,30 @@ def apply_policy_guardrails(
         data["urgency_level"] = UrgencyLevel.URGENT
 
     # DND opt-out override (TC-08)
+    temporary = re.search(
+        r"\b(?:do\s+not|don'?t)\s+call(?:\s+me)?\s+(?:before|after|until|till|between|at|in|during|today|tomorrow|tonight|right\s+now|on|this|next|for)\b",
+        raw_text, re.I,
+    )
+    if temporary and not is_dnd_request(raw_text):
+        data["do_not_call"] = False
+        if data["intent_override"] == IntentOverride.DND:
+            data["intent_override"] = IntentOverride.NONE
     if data.get("do_not_call") or is_dnd_request(raw_text):
         data["do_not_call"] = True
         data["intent_override"] = IntentOverride.DND
 
-    # Intent priority (Bug 4): explicit reschedule beats unavailability-as-cancel;
-    # explicit cancel overrides BOTH confirm (1) and reschedule (3).
-    if not data["do_not_call"]:
-        if _has_unnegated_match(_RESCHEDULE_EXPLICIT_PATTERNS, raw_text):
-            data["intent_override"] = IntentOverride.RESCHEDULE
-        elif _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, raw_text):
-            data["intent_override"] = IntentOverride.CANCEL
-
-    # Ambiguous time guard (TC-04): NEVER silently guess a slot
-    has_uncertainty = bool(
-        re.search(r"\b(?:maybe|perhaps|probably|sometime|anytime|shayad)\b|शायद|कभी\s+भी", raw_text, re.IGNORECASE)
-    )
-    if _AMBIGUOUS_TIME_PATTERNS.search(raw_text) and (has_uncertainty or not _detect_exact_slot(raw_text)):
+    slot, ambiguous = _slot_request(raw_text)
+    intent = _latest_intent(raw_text, slot)
+    if not data["do_not_call"] and intent != IntentOverride.NONE:
+        data["intent_override"] = intent
+    if ambiguous:
         data["slot_is_ambiguous"] = True
-        data["preferred_slot_code"] = None
-        data["needs_clarification"] = True
-        if not data.get("preferred_slot_raw"):
-            data["preferred_slot_raw"] = raw_text.strip()
+        data["preferred_slot_raw"] = data.get("preferred_slot_raw") or raw_text.strip()
+    elif slot and ("\n" in raw_text or not data.get("preferred_slot_code")
+                   or re.search(r"\bfrom\b.*\bto\b|not possible|से\s*\d+\s*बजे", raw_text, re.I)):
+        data["preferred_slot_code"] = slot
+        data["slot_is_ambiguous"] = False
+        data["needs_clarification"] = False
 
     # Keep consistency invariant if LLM returned slot_is_ambiguous=True + a guessed slot
     if data.get("slot_is_ambiguous"):
@@ -383,7 +421,12 @@ def run_detail_agent(
     decision_logs: list[dict[str, Any]] = list(state.get("decision_logs", []))
 
     now_iso = datetime.now(timezone.utc).isoformat()
-    if raw_text:
+    if state.get("interactive_turns"):
+        for turn in state["interactive_turns"]:
+            transcript.append({**turn, "turn": len(transcript) + 1})
+    elif raw_text and not any(
+        turn["role"] == "customer" and turn["message"] == raw_text for turn in transcript
+    ):
         transcript.append(
             {
                 "turn": len(transcript) + 1,

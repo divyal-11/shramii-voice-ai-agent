@@ -160,6 +160,9 @@ def run_decision_agent(
     retry_exhausted = bool(state.get("retry_exhausted", False))
     rag_escalated = bool(state.get("rag_escalated", False))
     rag_answer = state.get("rag_answer")
+    lookups = state.get("rag_lookups") or []
+    question = lookups[-1]["query"] if lookups else (state.get("extracted_details") or {}).get("customer_question")
+    faq_tag = HumanQueueTag.UNKNOWN_PRICING if is_price_question(question) else HumanQueueTag.RAG_UNAVAILABLE
     extracted_raw = state.get("extracted_details")
     extracted = (
         ExtractedVisitDetails.model_validate(extracted_raw) if extracted_raw else None
@@ -275,9 +278,8 @@ def run_decision_agent(
         )
 
     # 4. RAG unknown answer / pricing escalation (TC-07)
-    elif rag_escalated:
-        is_price_q = is_price_question(extracted.customer_question if extracted else None)
-        tag = HumanQueueTag.UNKNOWN_PRICING if is_price_q else HumanQueueTag.RAG_UNAVAILABLE
+    elif rag_escalated and not (extracted and extracted.intent_override == IntentOverride.CANCEL):
+        tag = faq_tag
         decision = AgentDecision(
             visit_id=visit_id,
             customer_id=customer_id,
@@ -311,8 +313,8 @@ def run_decision_agent(
             technician_id=None,
             slot_code=None,
             urgency=UrgencyLevel.NORMAL,
-            requires_human=False,
-            human_queue_tag=None,
+            requires_human=bool(rag_escalated),
+            human_queue_tag=faq_tag if rag_escalated else None,
             reason=(
                 f"Overrode DTMF confirm to CANCEL after customer stated unavailability; freed {original_slot.value} for waitlist."
                 if contradiction
@@ -337,6 +339,9 @@ def run_decision_agent(
             if contradiction
             else f"Your visit for tomorrow has been cancelled.{promo_note}"
         )
+
+        if rag_escalated:
+            final_customer_message += " " + (rag_answer or "A human will follow up on your question.")
 
     # 6. Ambiguous/uncertain time preference (TC-04) — never guess
     elif extracted and (extracted.slot_is_ambiguous or extracted.needs_clarification):

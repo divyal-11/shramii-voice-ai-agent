@@ -60,18 +60,12 @@ class InMemoryScheduleStore:
 
     def fetch_visits_for_date(self, visit_date: date) -> list[dict[str, Any]]:
         target = visit_date.isoformat()
-        rows = [
-            deepcopy(v)
-            for v in self.visits.values()
-            if str(v["visit_date"]) == target
-        ]
-        for row in rows:
-            cust = self.customers.get(row["customer_id"], {})
-            row.setdefault("customer_name", cust.get("full_name", row["customer_id"]))
-            row.setdefault(
-                "preferred_language", cust.get("preferred_language", "en")
-            )
-            row["do_not_call"] = bool(cust.get("do_not_call", False))
+        rows = []
+        for visit in self.visits.values():
+            if str(visit["visit_date"]) == target:
+                row = self.fetch_visit_by_id(visit["visit_id"])
+                if row:
+                    rows.append(row)
         return sorted(rows, key=lambda r: r["visit_id"])
 
     def fetch_visit_by_id(self, visit_id: str) -> dict[str, Any] | None:
@@ -79,6 +73,14 @@ class InMemoryScheduleStore:
         if not visit:
             return None
         row = deepcopy(visit)
+        # For a follow-up, the starting reservation is the last committed move.
+        for entry in reversed(self.final_schedule):
+            if (entry.get("visit_id") == visit_id and entry.get("is_current", True)
+                    and entry["schedule_status"] in {"confirmed", "rescheduled"}
+                    and str(entry["visit_date"]) == str(row["visit_date"])):
+                row["original_slot_code"] = entry["slot_code"]
+                row["assigned_technician_id"] = entry["technician_id"]
+                break
         cust = self.customers.get(row["customer_id"], {})
         row.setdefault("customer_name", cust.get("full_name", row["customer_id"]))
         row.setdefault("preferred_language", cust.get("preferred_language", "en"))
@@ -199,6 +201,8 @@ class InMemoryScheduleStore:
             if not tech_id or not slot_code:
                 raise ValueError("Active schedule rows require technician_id and slot_code.")
             for existing in self.final_schedule:
+                if entry.get("visit_id") and existing.get("visit_id") == entry["visit_id"]:
+                    continue  # Reconfirming this visit replaces its own reservation.
                 if (
                     existing.get("is_current", True)
                     and existing.get("schedule_status") in active_status_values

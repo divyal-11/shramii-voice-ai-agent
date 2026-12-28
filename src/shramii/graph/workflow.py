@@ -47,11 +47,18 @@ def build_workflow(
     """Compile the Shramii 3-agent LangGraph StateGraph with conditional routing & human handoff."""
 
     def calling_node(state: CallGraphState) -> dict[str, Any]:
-        return run_calling_agent(
+        result = run_calling_agent(
             dict(state),
             max_dtmf_retries=max_dtmf_retries,
             max_no_answer_retries=max_no_answer_retries,
         )
+
+        if result.get("call_outcome") == CallOutcome.DND_OPTED_OUT.value:
+            records = result.get("call_records") or []
+            reply = records[-1].get("customer_reply") if records else None
+            if has_safety_hazard(reply):
+                result["free_text_reply"] = reply
+        return result
 
     def detail_node(state: CallGraphState) -> dict[str, Any]:
         return run_detail_agent(dict(state), llm=llm, strict_llm=strict_llm)
@@ -232,6 +239,62 @@ def build_workflow(
         requires_human = bool(state.get("requires_human", False))
         human_queue_tag = state.get("human_queue_tag")
 
+        def handle_waitlist_conflict(reason: str) -> None:
+            nonlocal waitlist_promotion
+            failed_promo = waitlist_promotion
+            waitlist_promotion = None
+            decision_logs.append(
+                {
+                    "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
+                    "session_id": session_id,
+                    "run_id": run_id,
+                    "visit_id": None,
+                    "waitlist_id": (failed_promo or {}).get("waitlist_id"),
+                    "customer_id": (failed_promo or {}).get("customer_id", state["customer_id"]),
+                    "agent_name": "supervisor",
+                    "event_type": "waitlist_conflict_blocked",
+                    "requires_human": True,
+                    "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
+                    "urgency": "normal",
+                    "reason": reason,
+                    "payload": failed_promo or {},
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            # Mark prior optimistic waitlist_promoted log so audit trail stays accurate.
+            for entry in decision_logs:
+                if entry.get("event_type") == "waitlist_promoted":
+                    entry["event_type"] = "waitlist_promotion_aborted"
+                    entry["requires_human"] = True
+                    entry["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
+                    entry["reason"] = reason
+            if transcript and transcript[-1]["role"] == "agent":
+                message = transcript[-1]["message"]
+                transcript[-1]["message"] = message.split(" Waitlist customer ", 1)[0].rstrip()
+
+        def handle_booking_conflict() -> None:
+            """Replace the tentative booking and all associated success messages."""
+            nonlocal waitlist_promotion, requires_human, human_queue_tag, status
+            assert updated_decision is not None
+            waitlist_promotion = None
+            requires_human = True
+            human_queue_tag = HumanQueueTag.SLOT_FULL.value
+            status = "escalated"
+            reason = "Another booking took the selected slot. A human coordinator will review availability."
+            updated_decision.update(
+                action="human_handoff", schedule_status="human_handoff",
+                technician_id=None, slot_code=None, requires_human=True,
+                human_queue_tag=human_queue_tag, reason=reason, alternative_slots=[],
+            )
+            if transcript and transcript[-1]["role"] == "agent":
+                transcript[-1]["message"] = reason
+            decision_logs[:] = [e for e in decision_logs if e["event_type"] != "waitlist_promoted"]
+            for entry in decision_logs:
+                if entry["agent_name"] == "decision_agent":
+                    entry.update(event_type="decision_human_handoff", requires_human=True,
+                                 human_queue_tag=human_queue_tag, reason=reason,
+                                 payload=dict(updated_decision))
+
         if schedule_store is not None:
             is_dnd_flag = (
                 state.get("call_outcome") == CallOutcome.DND_OPTED_OUT.value
@@ -261,56 +324,9 @@ def build_workflow(
                         schedule_to_visit_status=_SCHEDULE_TO_VISIT_STATUS,
                     )
                     if tx_result and tx_result.get("waitlist_error"):
-                        failed_promo = waitlist_promotion
-                        waitlist_promotion = None
-                        decision_logs.append(
-                            {
-                                "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
-                                "session_id": session_id,
-                                "run_id": run_id,
-                                "visit_id": None,
-                                "waitlist_id": (failed_promo or {}).get("waitlist_id"),
-                                "customer_id": (failed_promo or {}).get("customer_id", state["customer_id"]),
-                                "agent_name": "supervisor",
-                                "event_type": "waitlist_conflict_blocked",
-                                "requires_human": True,
-                                "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
-                                "urgency": "normal",
-                                "reason": tx_result["waitlist_error"],
-                                "payload": failed_promo or {},
-                                "created_at": datetime.now(timezone.utc).isoformat(),
-                            }
-                        )
-                        # Mark prior optimistic waitlist_promoted log so audit trail stays accurate.
-                        for entry in decision_logs:
-                            if entry.get("event_type") == "waitlist_promoted":
-                                entry["event_type"] = "waitlist_promotion_aborted"
-                                entry["requires_human"] = True
-                                entry["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
-                                entry["reason"] = tx_result["waitlist_error"]
-                        # Issue 3: never leave a transcript line claiming waitlist assignment succeeded.
-                        import re as _re
-
-                        for turn in transcript:
-                            if turn.get("role") == "agent" and "has been assigned to the freed slot" in str(turn.get("message", "")):
-                                turn["message"] = _re.sub(
-                                    r"\s*Waitlist customer\s+\S+\s+has been assigned to the freed slot\.?",
-                                    "",
-                                    str(turn["message"]),
-                                ).strip()
-                except SlotAlreadyBookedError as exc:
-                    waitlist_promotion = None
-                    if updated_decision is not None:
-                        updated_decision["action"] = "human_handoff"
-                        updated_decision["schedule_status"] = "human_handoff"
-                        updated_decision["technician_id"] = None
-                        updated_decision["slot_code"] = None
-                        updated_decision["requires_human"] = True
-                        updated_decision["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
-                        updated_decision["reason"] = str(exc)
-                    requires_human = True
-                    human_queue_tag = HumanQueueTag.SLOT_FULL.value
-                    status = "escalated"
+                        handle_waitlist_conflict(tx_result["waitlist_error"])
+                except SlotAlreadyBookedError:
+                    handle_booking_conflict()
                     schedule_store.apply_workflow_outcome_atomic(
                         run_id=run_id,
                         visit_date=visit_date_str,
@@ -352,18 +368,8 @@ def build_workflow(
                                 "human_queue_tag": updated_decision.get("human_queue_tag"),
                             }
                         )
-                    except SlotAlreadyBookedError as exc:
-                        waitlist_promotion = None
-                        updated_decision["action"] = "human_handoff"
-                        updated_decision["schedule_status"] = "human_handoff"
-                        updated_decision["technician_id"] = None
-                        updated_decision["slot_code"] = None
-                        updated_decision["requires_human"] = True
-                        updated_decision["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
-                        updated_decision["reason"] = str(exc)
-                        requires_human = True
-                        human_queue_tag = HumanQueueTag.SLOT_FULL.value
-                        status = "escalated"
+                    except SlotAlreadyBookedError:
+                        handle_booking_conflict()
                         schedule_store.insert_final_schedule_entry(
                             {
                                 "run_id": run_id,
@@ -376,7 +382,7 @@ def build_workflow(
                                 "schedule_status": "human_handoff",
                                 "source_type": "existing_visit",
                                 "urgency": updated_decision.get("urgency", "normal"),
-                                "reason": str(exc),
+                                "reason": updated_decision["reason"],
                                 "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
                             }
                         )
@@ -415,24 +421,7 @@ def build_workflow(
                             waitlist_promotion["waitlist_id"], WaitlistStatus.ASSIGNED.value
                         )
                     except SlotAlreadyBookedError as exc:
-                        decision_logs.append(
-                            {
-                                "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
-                                "session_id": session_id,
-                                "run_id": run_id,
-                                "visit_id": None,
-                                "waitlist_id": waitlist_promotion.get("waitlist_id"),
-                                "customer_id": waitlist_promotion["customer_id"],
-                                "agent_name": "supervisor",
-                                "event_type": "waitlist_conflict_blocked",
-                                "requires_human": True,
-                                "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
-                                "urgency": "normal",
-                                "reason": str(exc),
-                                "payload": waitlist_promotion,
-                                "created_at": datetime.now(timezone.utc).isoformat(),
-                            }
-                        )
+                        handle_waitlist_conflict(str(exc))
 
         if log_store is not None:
             lang = LanguageCode(
@@ -503,6 +492,8 @@ def build_workflow(
         extracted = state.get("extracted_details") or {}
         if extracted.get("safety_hazard") or extracted.get("do_not_call"):
             # Never delay urgent safety hazards or DND opt-outs behind FAQ lookup.
+            return "decision_agent"
+        if state.get("interactive_turns") and state.get("rag_lookups"):
             return "decision_agent"
         if (extracted.get("customer_question") or "").strip():
             return "rag_agent"

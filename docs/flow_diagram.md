@@ -13,7 +13,7 @@ flowchart TD
     DETAIL -->|"customer_question present"| RAG["RAG Agent<br/>H2-chunked FAQ & inspection fee list<br/>(Abstains on unknown repair quotes → escalates)"]
     DETAIL -->|"no question"| DEC
 
-    RAG --> DEC["Decision Agent<br/>Deterministic scheduler & priority rules:<br/>1. DND → close & persist opt-out<br/>2. Safety hazard → urgent human handoff<br/>3. Retries exhausted → human handoff<br/>4. RAG unknown → human handoff<br/>5. Cancel / contradiction → cancel + promote waitlist<br/>6. Ambiguous time → human handoff (never guess)<br/>7. Slot full → alternatives + human handoff<br/>8. Available → confirm / reschedule"]
+    RAG --> DEC["Decision Agent<br/>Deterministic scheduler & priority rules:<br/>1. Safety hazard → urgent handoff and save any opt-out<br/>2. DND → close & persist opt-out<br/>3. Retries exhausted → human handoff<br/>4. Unknown FAQ → human review, honor explicit cancellation<br/>5. Cancel / contradiction → cancel + promote waitlist<br/>6. Ambiguous time → human handoff (never guess)<br/>7. Slot full → alternatives + human handoff<br/>8. Available → confirm / reschedule"]
 
     DEC -->|"requires_human = true"| HANDOFF["Human Handoff Node<br/>Tag queue (safety_hazard, ambiguous_time,<br/>unknown_pricing, slot_full, max_retries, no_answer)"]
     DEC -->|"requires_human = false"| PERSIST

@@ -281,6 +281,7 @@ class CallGraphState(TypedDict, total=False):
     # Simulated inputs
     dtmf_inputs: list[str | None]
     free_text_reply: str | None
+    interactive_turns: list[dict[str, Any]]
 
     # Calling agent state
     attempt_number: int

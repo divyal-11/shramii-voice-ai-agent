@@ -73,9 +73,9 @@ class PostgresRepository:
                 c.phone,
                 c.preferred_language,
                 c.do_not_call,
-                v.assigned_technician_id,
+                COALESCE(fs.technician_id, v.assigned_technician_id) AS assigned_technician_id,
                 v.visit_date,
-                v.original_slot_code,
+                COALESCE(fs.slot_code, v.original_slot_code) AS original_slot_code,
                 v.appliance_type,
                 v.reported_issue,
                 COALESCE(v.address_landmark, c.address_landmark) AS address_landmark,
@@ -84,6 +84,9 @@ class PostgresRepository:
                 v.source_ref
             FROM visits v
             JOIN customers c ON c.customer_id = v.customer_id
+            LEFT JOIN final_schedule fs ON fs.visit_id = v.visit_id
+                AND fs.visit_date = v.visit_date AND fs.is_current
+                AND fs.schedule_status IN ('confirmed', 'rescheduled')
             WHERE v.visit_date = %s
             ORDER BY v.visit_id
         """
@@ -104,9 +107,9 @@ class PostgresRepository:
                 c.phone,
                 c.preferred_language,
                 c.do_not_call,
-                v.assigned_technician_id,
+                COALESCE(fs.technician_id, v.assigned_technician_id) AS assigned_technician_id,
                 v.visit_date,
-                v.original_slot_code,
+                COALESCE(fs.slot_code, v.original_slot_code) AS original_slot_code,
                 v.appliance_type,
                 v.reported_issue,
                 COALESCE(v.address_landmark, c.address_landmark) AS address_landmark,
@@ -115,6 +118,9 @@ class PostgresRepository:
                 v.source_ref
             FROM visits v
             JOIN customers c ON c.customer_id = v.customer_id
+            LEFT JOIN final_schedule fs ON fs.visit_id = v.visit_id
+                AND fs.visit_date = v.visit_date AND fs.is_current
+                AND fs.schedule_status IN ('confirmed', 'rescheduled')
             WHERE v.visit_id = %s
         """
         with self._connect() as conn:
