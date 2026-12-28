@@ -41,8 +41,8 @@ docker compose up -d
 # Dry-run all 8 mandatory cases + EN/HI happy paths
 .\.venv\Scripts\shramii.exe run-cases --include-happy
 
-# Live run against PostgreSQL + MongoDB + Groq
-.\.venv\Scripts\shramii.exe run-cases --live --use-llm --include-happy --json-out docs/test_case_results.json
+# Live run against PostgreSQL + MongoDB + Groq (--reset-db makes repeated demos deterministic)
+.\.venv\Scripts\shramii.exe run-cases --live --reset-db --use-llm --include-happy --json-out docs/test_case_results.json
 
 # Interactive single-visit text simulation
 .\.venv\Scripts\shramii.exe simulate --visit-id VISIT-009 --use-llm

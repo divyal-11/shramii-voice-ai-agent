@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from shramii.rag.faq_rag import is_price_question
 from shramii.schemas import (
     SLOT_LABELS,
     AgentDecision,
@@ -213,6 +214,7 @@ def run_decision_agent(
 
     # 3. Calling menu retries exhausted (TC-01 wrong key / TC-02 no answer)
     elif retry_exhausted and call_outcome == CallOutcome.INVALID_KEY.value:
+        attempts = int(state.get("attempt_number", 1))
         decision = AgentDecision(
             visit_id=visit_id,
             customer_id=customer_id,
@@ -223,7 +225,7 @@ def run_decision_agent(
             urgency=UrgencyLevel.NORMAL,
             requires_human=True,
             human_queue_tag=HumanQueueTag.MAX_RETRIES,
-            reason="Invalid DTMF key persisted past max retries; escalated to human agent to confirm booking.",
+            reason=f"Invalid DTMF key persisted across {attempts} attempt(s); escalated to human agent to confirm booking.",
         )
         final_customer_message = (
             "We could not capture a valid keypad option. A human agent will reach out to confirm your booking."
@@ -248,15 +250,8 @@ def run_decision_agent(
 
     # 4. RAG unknown answer / pricing escalation (TC-07)
     elif rag_escalated:
-        is_price_question = bool(
-            extracted
-            and extracted.customer_question
-            and any(
-                w in extracted.customer_question.lower()
-                for w in ("cost", "price", "charge", "fee", "kharcha", "kitna", "खर्च", "कीमत")
-            )
-        )
-        tag = HumanQueueTag.UNKNOWN_PRICING if is_price_question else HumanQueueTag.RAG_UNAVAILABLE
+        is_price_q = is_price_question(extracted.customer_question if extracted else None)
+        tag = HumanQueueTag.UNKNOWN_PRICING if is_price_q else HumanQueueTag.RAG_UNAVAILABLE
         decision = AgentDecision(
             visit_id=visit_id,
             customer_id=customer_id,

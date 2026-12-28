@@ -92,3 +92,40 @@ def test_guardrail_forces_burning_smell_urgent():
     )
     assert s.safety_hazard is True
     assert s.urgency_level == UrgencyLevel.URGENT
+
+
+def test_guardrail_respects_negations_and_time_scoped_dnd():
+    # Must NOT cancel when customer explicitly says do not cancel
+    keep = run_detail_agent(_state("Please do not cancel my visit, I will be home"))
+    assert keep["extracted_details"]["intent_override"] == "none"
+
+    keep2 = run_detail_agent(_state("Don't cancel the visit tomorrow"))
+    assert keep2["extracted_details"]["intent_override"] == "none"
+
+    # Must NOT trigger permanent DND for time-scoped "don't call before 9 AM"
+    scoped = run_detail_agent(_state("Please don't call before 9 AM, call me at 10 AM"))
+    assert scoped["extracted_details"]["do_not_call"] is False
+
+    # Must NOT trigger urgent hazard for negated "no burning smell"
+    safe = run_detail_agent(_state("There is no burning smell, just AC not cooling"))
+    assert safe["extracted_details"]["safety_hazard"] is False
+
+    # Must catch Hindi Devanagari DND "मुझे दोबारा कॉल मत कीजिए"
+    hi_dnd = run_detail_agent(_state("मुझे दोबारा कॉल मत कीजिए"))
+    assert hi_dnd["extracted_details"]["do_not_call"] is True
+    assert hi_dnd["extracted_details"]["intent_override"] == "dnd"
+
+    # Must keep "Maybe 4 PM to 6 PM" ambiguous rather than locking EVENING
+    maybe_slot = run_detail_agent(_state("Maybe 4 PM to 6 PM", call_outcome="reschedule_requested"))
+    assert maybe_slot["extracted_details"]["slot_is_ambiguous"] is True
+    assert maybe_slot["extracted_details"]["preferred_slot_code"] is None
+
+    # Pressing 3 (reschedule) with empty text must request clarification instead of confirming old slot
+    empty_resched = run_detail_agent(_state("", call_outcome="reschedule_requested"))
+    assert empty_resched["extracted_details"]["needs_clarification"] is True
+    assert empty_resched["extracted_details"]["preferred_slot_code"] is None
+
+    # Half-hour slot "12:30 PM" resolves to MORNING_2
+    half_hr = run_detail_agent(_state("Come at 12:30 PM tomorrow", call_outcome="reschedule_requested"))
+    assert half_hr["extracted_details"]["preferred_slot_code"] == "MORNING_2"
+

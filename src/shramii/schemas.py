@@ -137,7 +137,12 @@ class ExtractedVisitDetails(BaseModel):
     do_not_call: bool = False
     needs_clarification: bool = False
     missing_fields: list[ExtractableField] = Field(default_factory=list)
-    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    confidence: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Extraction confidence between 0.0 and 1.0 (e.g. 0.90-0.98 for clear replies, 0.50-0.75 for ambiguous/partial replies).",
+    )
     notes: str | None = None
 
     @model_validator(mode="after")

@@ -11,7 +11,7 @@ from shramii.agents.calling_agent import run_calling_agent
 from shramii.agents.decision_agent import run_decision_agent
 from shramii.agents.detail_agent import run_detail_agent
 from shramii.db.memory import SlotAlreadyBookedError
-from shramii.rag.faq_rag import FAQRetriever
+from shramii.rag.faq_rag import FAQRetriever, is_price_question
 from shramii.schemas import (
     CallGraphState,
     CallOutcome,
@@ -110,11 +110,7 @@ def build_workflow(
                 "requires_human": bool(result_dict["escalated"]),
                 "human_queue_tag": (
                     HumanQueueTag.UNKNOWN_PRICING.value
-                    if result_dict["escalated"]
-                    and any(
-                        k in question.lower()
-                        for k in ("cost", "price", "charge", "fee", "kharcha", "kitna", "खर्च", "कीमत")
-                    )
+                    if result_dict["escalated"] and is_price_question(question)
                     else (HumanQueueTag.RAG_UNAVAILABLE.value if result_dict["escalated"] else None)
                 ),
                 "urgency": "normal",
@@ -234,6 +230,8 @@ def build_workflow(
                     )
                 except SlotAlreadyBookedError as exc:
                     # DB uniqueness constraint caught a concurrent double-booking attempt!
+                    # Never promote waitlist into the customer's original slot when their move failed.
+                    waitlist_promotion = None
                     updated_decision["action"] = "human_handoff"
                     updated_decision["schedule_status"] = "human_handoff"
                     updated_decision["technician_id"] = None

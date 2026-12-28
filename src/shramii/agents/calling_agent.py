@@ -2,22 +2,13 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime, timezone
 from typing import Any
 
+from shramii.agents.detail_agent import is_dnd_request
 from shramii.schemas import CallOutcome
 
 CALLING_PROMPT = "Press 1 to confirm tomorrow's visit, 2 to cancel, 3 to reschedule."
-
-_DND_CALL_PATTERN = re.compile(
-    r"("
-    r"do\s+not\s+call|don'?t\s+call|stop\s+calling|remove\s+my\s+number|unsubscribe"
-    r"|call\s+mat\s+kar|dobara\s+call|phone\s+mat\s+kar"
-    r"|कॉल\s+मत\s+कर|दोबारा\s+कॉल\s+न|फ़ोन\s+मत\s+कर"
-    r")",
-    re.IGNORECASE,
-)
 
 
 def _utc_now() -> str:
@@ -25,9 +16,7 @@ def _utc_now() -> str:
 
 
 def _detect_inline_dnd(value: str | None) -> bool:
-    if not value:
-        return False
-    return bool(_DND_CALL_PATTERN.search(value))
+    return is_dnd_request(value)
 
 
 def run_calling_agent(
@@ -366,6 +355,22 @@ def run_calling_agent(
 
     # Exhausted all provided or max retry attempts without valid selection.
     tag = "max_retries" if last_outcome == CallOutcome.INVALID_KEY else "no_answer"
+    hit_limit = (
+        invalid_count >= max_dtmf_retries
+        if last_outcome == CallOutcome.INVALID_KEY
+        else no_answer_count >= max_no_answer_retries
+    )
+    if not hit_limit:
+        if last_outcome == CallOutcome.INVALID_KEY:
+            last_reply = (
+                f"No valid option received after {attempt_number} attempt(s). "
+                "We are routing this booking to a human agent to assist you."
+            )
+        else:
+            last_reply = (
+                f"No answer received after {attempt_number} attempt(s). "
+                "We left a polite follow-up note and routed this visit for human callback."
+            )
     add_log(
         "calling_retries_exhausted",
         f"Calling menu ended with '{last_outcome.value}' after {attempt_number} attempt(s); escalating ({tag}).",

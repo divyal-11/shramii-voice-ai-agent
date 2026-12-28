@@ -32,12 +32,24 @@ class PostgresRepository:
                 return bool(row and row["ok"] == 1)
 
     def apply_sql_file(self, sql_path: Path) -> None:
-        """Execute a SQL file (e.g., Codex's schema.sql or seed.sql) atomically."""
+        """Execute a SQL file (e.g., schema.sql or seed.sql) atomically."""
         sql_text = sql_path.read_text(encoding="utf-8")
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql_text)
             conn.commit()
+
+    def reset_demo_data(self, schema_sql: Path, seed_sql: Path) -> None:
+        """Truncate demo tables cleanly and re-seed fresh mock data for repeatable live demos."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "TRUNCATE TABLE final_schedule, call_responses, waiting_list, "
+                    "visits, customers, technicians, time_slots RESTART IDENTITY CASCADE"
+                )
+            conn.commit()
+        self.apply_sql_file(schema_sql)
+        self.apply_sql_file(seed_sql)
 
     def fetch_technicians(self, active_only: bool = True) -> list[dict[str, Any]]:
         query = (

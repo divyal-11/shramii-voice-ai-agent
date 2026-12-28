@@ -36,11 +36,11 @@ _BILINGUAL_SYNONYMS: dict[str, list[str]] = {
     "daam": ["cost", "price", "charge"],
     "paisa": ["cost", "price", "charge", "fee"],
     "paise": ["cost", "price", "charge", "fee"],
+    "rate": ["price", "cost", "charge"],
     "charge": ["charge", "fee", "inspection", "visit"],
     "fee": ["fee", "charge", "inspection", "visit"],
-    "cost": ["cost", "price", "charge", "fee", "repair"],
+    "cost": ["cost", "price", "charge", "fee"],
     "price": ["price", "cost", "charge", "fee"],
-    "repair": ["repair", "fix", "service"],
     "cancel": ["cancel", "cancellation"],
     "reschedule": ["reschedule", "change", "slot"],
     "warranty": ["warranty", "spare", "parts"],
@@ -49,15 +49,41 @@ _BILINGUAL_SYNONYMS: dict[str, list[str]] = {
     "smoke": ["smoke", "burning", "safety", "hazard"],
 }
 
+_PRICE_QUERY_KEYWORDS = (
+    "cost",
+    "price",
+    "charge",
+    "fee",
+    "rate",
+    "quote",
+    "estimate",
+    "kharcha",
+    "kitna",
+    "kitne",
+    "daam",
+    "paisa",
+    "paise",
+    "खर्च",
+    "कीमत",
+    "पैसे",
+)
+
 _REPAIR_QUOTE_PATTERNS = re.compile(
     r"("
-    r"how\s+much\s+(will|does|is|for).*?(repair|fix|replace|service|cost|part|compressor|pcb|motor|magnetron)"
-    r"|repair\s+(cost|price|charge|estimate|quote)"
-    r"|exact\s+(cost|price|repair|quote)"
-    r"|kitn[ae]\s+(kharcha|paisa|paise|lagega|hoga|cost|charge)"
-    r"|cost\s+(of|to)\s+(repair|fix|replace)"
+    r"how\s+much\s+(?:will|does|is|for).*?(?:repair|fix|replace|service|cost|part|compressor|pcb|motor|coil|magnetron|gas|drum|thermostat|filter)"
+    r"|repair\s+(?:cost|price|charge|estimate|quote|rate)"
+    r"|(?:compressor|pcb|motor|coil|magnetron|gas\s+refill|spare\s*part|part|drum|thermostat|filter)(?:\s+replacement|\s+change)?\s*(?:ka\s+)?(?:cost|price|charge|rate|estimate|quote)"
+    r"|exact\s+(?:cost|price|repair|quote)"
+    r"|kitn[ae]\s+(?:kharcha|paisa|paise|lagega|hoga|cost|charge|rate)"
+    r"|rate\s+kya"
+    r"|cost\s+(?:of|to)\s+(?:repair|fix|replace)"
     r"|मरम्मत\s+का\s+खर्च|कितना\s+खर्च|कितने\s+पैसे|कीमत\s+क्या"
     r")",
+    re.IGNORECASE,
+)
+
+_UNSUPPORTED_APPLIANCE_PATTERNS = re.compile(
+    r"\b(?:tv|tvs|television|laptop|phone|mobile|dishwasher|chimney|blender|mixer|fan|cooler|solar)\b",
     re.IGNORECASE,
 )
 
@@ -65,6 +91,14 @@ _INSPECTION_ONLY_PATTERNS = re.compile(
     r"(inspection|visit|visiting|checkup|check-up|diagnosis|service)\s*(fee|charge|cost|price)",
     re.IGNORECASE,
 )
+
+
+def is_price_question(query: str | None) -> bool:
+    """Shared pricing-intent check used by RAG node and Decision Agent."""
+    if not query:
+        return False
+    lowered = query.lower()
+    return any(k in lowered for k in _PRICE_QUERY_KEYWORDS)
 
 _TOKEN_RE = re.compile(r"[\w\u0900-\u097F]+", re.UNICODE)
 
@@ -315,6 +349,18 @@ class FAQRetriever:
         top_chunks = [chunk for chunk, score in hits if score >= max(0.2, best_score * 0.65)]
         context = "\n\n".join(f"## {c.section}\n{c.content}" for c in top_chunks)
 
+        # Offline guard: if customer asks about an appliance/item not listed in the FAQ, abstain.
+        unsupported = _UNSUPPORTED_APPLIANCE_PATTERNS.search(query)
+        if unsupported and unsupported.group(0).lower() not in context.lower() and llm is None:
+            return RAGLookupResult(
+                query=query,
+                matched=False,
+                score=round(min(1.0, max(0.0, best_score)), 3),
+                sources=sources,
+                answer=_format_not_found_message(language),
+                escalated=True,
+            )
+
         if llm is not None:
             structured_llm = llm.with_structured_output(GroundedFAQAnswer)
             chain = _RAG_PROMPT | structured_llm
@@ -362,7 +408,8 @@ class FAQRetriever:
             if re.search(r"(inspection|visit|fee|charge)", chunk.full_text, re.IGNORECASE):
                 for line in chunk.content.splitlines():
                     if re.search(r"(inr|rs\.?|₹)\s*\d+", line, re.IGNORECASE):
-                        return line.strip(" -*")
+                        cleaned = line.strip(" -*").replace("**", "").rstrip(".")
+                        return cleaned
         return None
 
 

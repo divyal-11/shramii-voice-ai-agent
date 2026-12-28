@@ -57,3 +57,12 @@ def test_calling_agent_skips_existing_dnd():
     out = run_calling_agent(_base_state(do_not_call_existing=True, dtmf_inputs=["1"]))
     assert out["call_outcome"] == "dnd_opted_out"
     assert out["call_records"][0]["outcome"] == "dnd_opted_out"
+
+
+def test_calling_agent_single_invalid_key_message_matches_attempts():
+    out = run_calling_agent(_base_state(dtmf_inputs=["7"]), max_dtmf_retries=2)
+    assert out["attempt_number"] == 1
+    assert out["retry_exhausted"] is True
+    assert "1 attempt" in out["calling_reply"]
+    assert "Please press 1" not in out["calling_reply"]
+

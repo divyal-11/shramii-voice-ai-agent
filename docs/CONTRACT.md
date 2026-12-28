@@ -19,7 +19,7 @@ If either agent needs a contract change, update this file explicitly via user co
 
 ## 2. Local Runtime Notes
 
-- **Docker Desktop** hosts PostgreSQL 16 on `localhost:5432`.
+- **Docker Desktop** hosts PostgreSQL 16 on `localhost:5434` (avoids common local `5432` conflicts; configurable via `POSTGRES_PORT`).
 - **MongoDB 8.3** is already running natively on Windows at `localhost:27017`.
   - In `docker-compose.yml`, keep the `mongo` service behind `profiles: ["with-mongo"]` (and/or map it to host port `27018:27017`) so `docker compose up -d` does not collide with local port `27017`.
 - **Database seed date**: `db/postgres/seed.sql` MUST use `CURRENT_DATE + 1` for tomorrow's visits and waiting list so the demo works on any day without manual date edits.
@@ -40,11 +40,11 @@ Exact variable names shared across `docker-compose.yml`, `.env.example`, and `sr
 | `LANGSMITH_API_KEY` | *(secret)* | LangSmith API key |
 | `LANGSMITH_PROJECT` | `shramii-voice-agent` | LangSmith project name |
 | `POSTGRES_HOST` | `localhost` | Postgres host |
-| `POSTGRES_PORT` | `5432` | Postgres port |
+| `POSTGRES_PORT` | `5434` | Postgres host port (container internal `5432`) |
 | `POSTGRES_DB` | `shramii` | Postgres database name |
 | `POSTGRES_USER` | `shramii` | Postgres username |
 | `POSTGRES_PASSWORD` | `shramii_dev_pass` | Local dev password (match `docker-compose.yml`) |
-| `POSTGRES_DSN` | `postgresql://shramii:shramii_dev_pass@localhost:5432/shramii` | Full psycopg connection DSN |
+| `POSTGRES_DSN` | `postgresql://shramii:shramii_dev_pass@localhost:5434/shramii` | Full psycopg connection DSN |
 | `MONGO_URI` | `mongodb://localhost:27017` | MongoDB connection string |
 | `MONGO_DB_NAME` | `shramii_agent` | MongoDB database name |
 | `SCHEDULE_DATE` | *(blank → tomorrow in `Asia/Kolkata`)* | Optional `YYYY-MM-DD` override |

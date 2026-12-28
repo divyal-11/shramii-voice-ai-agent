@@ -3,7 +3,7 @@
     "case_id": "TC-01",
     "title": "Presses 7 (invalid key)",
     "visit_id": "VISIT-001",
-    "langsmith_run_id": "931c1df7-3a79-4f26-8b6b-d608dad03e73",
+    "langsmith_run_id": "6ed9f742-b19b-4fab-bf7d-6b7637f86c65",
     "call_outcome": "invalid_key",
     "extracted_details": null,
     "rag_lookups": [],
@@ -18,7 +18,7 @@
       "urgency": "normal",
       "requires_human": true,
       "human_queue_tag": "max_retries",
-      "reason": "Invalid DTMF key persisted past max retries; escalated to human agent to confirm booking.",
+      "reason": "Invalid DTMF key persisted across 2 attempt(s); escalated to human agent to confirm booking.",
       "alternative_slots": []
     },
     "waitlist_promotion": null
@@ -27,7 +27,7 @@
     "case_id": "TC-02",
     "title": "Does not answer",
     "visit_id": "VISIT-002",
-    "langsmith_run_id": "c61f7987-d71c-41f9-a830-655ad60b008d",
+    "langsmith_run_id": "d4df9f15-07a3-467c-9eca-c0bee3c88669",
     "call_outcome": "no_answer",
     "extracted_details": null,
     "rag_lookups": [],
@@ -51,7 +51,7 @@
     "case_id": "TC-03",
     "title": "Presses 1, then 'Actually, I will not be home'",
     "visit_id": "VISIT-003",
-    "langsmith_run_id": "7ecd1902-8537-4751-a054-4e0d7d3f2640",
+    "langsmith_run_id": "7cb19088-bffa-45d4-b031-7c138fd9e65f",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -60,7 +60,7 @@
       "appliance_problem": null,
       "address_landmark": "Behind BDA Complex HSR",
       "preferred_slot_raw": null,
-      "preferred_slot_code": "MORNING_1",
+      "preferred_slot_code": null,
       "slot_is_ambiguous": false,
       "urgency_level": "normal",
       "safety_hazard": false,
@@ -69,9 +69,10 @@
       "do_not_call": false,
       "needs_clarification": false,
       "missing_fields": [
-        "appliance_problem"
+        "appliance_problem",
+        "preferred_slot_code"
       ],
-      "confidence": 0.0,
+      "confidence": 0.96,
       "notes": null
     },
     "rag_lookups": [],
@@ -108,7 +109,7 @@
     "case_id": "TC-04",
     "title": "Says 'Come sometime after lunch, maybe'",
     "visit_id": "VISIT-004",
-    "langsmith_run_id": "d3081b01-78c6-4ae8-82f4-83ea98f41d07",
+    "langsmith_run_id": "cca689dc-d464-4691-832a-a8ab4e00280e",
     "call_outcome": "reschedule_requested",
     "extracted_details": {
       "language_detected": "en",
@@ -129,7 +130,7 @@
         "appliance_problem",
         "preferred_slot_code"
       ],
-      "confidence": 0.0,
+      "confidence": 0.95,
       "notes": null
     },
     "rag_lookups": [],
@@ -153,7 +154,7 @@
     "case_id": "TC-05",
     "title": "Asks for a slot that is already full (MORNING_1)",
     "visit_id": "VISIT-005",
-    "langsmith_run_id": "628a06ff-b230-42ec-af86-94230d3e65f3",
+    "langsmith_run_id": "eaeaa0b6-2fe7-41b2-8f07-6fd57fa9321c",
     "call_outcome": "reschedule_requested",
     "extracted_details": {
       "language_detected": "en",
@@ -173,7 +174,7 @@
       "missing_fields": [
         "appliance_problem"
       ],
-      "confidence": 0.0,
+      "confidence": 0.96,
       "notes": null
     },
     "rag_lookups": [],
@@ -201,13 +202,13 @@
     "case_id": "TC-06",
     "title": "Reports a burning smell from the appliance",
     "visit_id": "VISIT-006",
-    "langsmith_run_id": "cb6d2a00-d031-4a21-974f-8ee8c1ce95f6",
+    "langsmith_run_id": "26035954-9b61-473a-a8c6-0f0abd453236",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
       "intent_override": "none",
       "appliance_type": "Microwave",
-      "appliance_problem": "Burning smell when turned on",
+      "appliance_problem": "Burning smell coming from the microwave when turned on",
       "address_landmark": "Near Agara Lake Gate",
       "preferred_slot_raw": null,
       "preferred_slot_code": null,
@@ -223,7 +224,7 @@
       "missing_fields": [
         "preferred_slot_code"
       ],
-      "confidence": 0.0,
+      "confidence": 0.96,
       "notes": null
     },
     "rag_lookups": [],
@@ -247,7 +248,7 @@
     "case_id": "TC-07",
     "title": "Asks 'How much will the repair cost?' (unknown)",
     "visit_id": "VISIT-007",
-    "langsmith_run_id": "304e98be-9713-48ff-9d40-40acf84cc144",
+    "langsmith_run_id": "055361c0-39c7-4b72-9072-baad73347858",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -256,7 +257,7 @@
       "appliance_problem": null,
       "address_landmark": "Opposite Indiranagar Club",
       "preferred_slot_raw": null,
-      "preferred_slot_code": null,
+      "preferred_slot_code": "AFTERNOON",
       "slot_is_ambiguous": false,
       "urgency_level": "normal",
       "safety_hazard": false,
@@ -265,23 +266,22 @@
       "do_not_call": false,
       "needs_clarification": false,
       "missing_fields": [
-        "appliance_problem",
-        "preferred_slot_code"
+        "appliance_problem"
       ],
-      "confidence": 0.0,
+      "confidence": 0.95,
       "notes": null
     },
     "rag_lookups": [
       {
         "query": "How much will the repair cost?",
         "matched": false,
-        "score": 0.877,
+        "score": 0.842,
         "sources": [
           "Inspection and Visit Charges",
           "Rescheduling and Cancellation Policy",
-          "Warranty and Spare Parts"
+          "Booking Confirmation FAQ"
         ],
-        "answer": "I cannot confirm the exact repair cost from our FAQ/price list because it requires on-site diagnosis (Standard inspection / visit charge for Refrigerator, Washing Machine, Microwave, RO Purifier, and Geyser: **INR 299** (waived if you approve the repair).). I am passing this request to a human specialist who will follow up with you.",
+        "answer": "I cannot confirm the exact repair cost from our FAQ/price list because it requires on-site diagnosis (Standard inspection / visit charge for Refrigerator, Washing Machine, Microwave, RO Purifier, and Geyser: INR 299 (waived if you approve the repair)). I am passing this request to a human specialist who will follow up with you.",
         "escalated": true
       }
     ],
@@ -305,7 +305,7 @@
     "case_id": "TC-08",
     "title": "Says 'Do not call me again'",
     "visit_id": "VISIT-008",
-    "langsmith_run_id": "72475527-3d58-4135-bab6-92cc009d0b33",
+    "langsmith_run_id": "0a39d7f1-aca6-4d7b-8b3a-b625b933a07a",
     "call_outcome": "dnd_opted_out",
     "extracted_details": null,
     "rag_lookups": [],
@@ -329,7 +329,7 @@
     "case_id": "HP-EN",
     "title": "English confirm with full details",
     "visit_id": "VISIT-009",
-    "langsmith_run_id": "64651d1f-9f8d-4545-ae75-26858f706302",
+    "langsmith_run_id": "3778a489-0455-437a-b2f9-33daa1a50510",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -347,7 +347,7 @@
       "do_not_call": false,
       "needs_clarification": false,
       "missing_fields": [],
-      "confidence": 1.0,
+      "confidence": 0.97,
       "notes": null
     },
     "rag_lookups": [],
@@ -371,15 +371,15 @@
     "case_id": "HP-HI",
     "title": "Hindi confirm with full details",
     "visit_id": "VISIT-010",
-    "langsmith_run_id": "f8c8f1c9-b74c-4212-aa4b-23ae8ea01b15",
+    "langsmith_run_id": "7e193e66-fc49-427e-bb0b-5d196b85afa9",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "hi",
       "intent_override": "none",
       "appliance_type": "Refrigerator",
-      "appliance_problem": "फ्रिज का दरवाज़ा ठीक से बंद नहीं होता",
+      "appliance_problem": "Door does not close properly",
       "address_landmark": "Near HSR Sector 2 Park",
-      "preferred_slot_raw": "शाम 4 बजे से 6 बजे ठीक है",
+      "preferred_slot_raw": "शाम 4 बजे से 6 बजे",
       "preferred_slot_code": "EVENING",
       "slot_is_ambiguous": false,
       "urgency_level": "normal",
@@ -389,7 +389,7 @@
       "do_not_call": false,
       "needs_clarification": false,
       "missing_fields": [],
-      "confidence": 0.0,
+      "confidence": 0.96,
       "notes": null
     },
     "rag_lookups": [],

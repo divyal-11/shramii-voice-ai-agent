@@ -41,7 +41,7 @@ def _load_retriever(settings: Any) -> FAQRetriever:
             enable_dense=True,
         )
     console.print(
-        f"[yellow]Note:[/yellow] {faq_path} not found yet (Codex artifact); using built-in mock FAQ."
+        f"[yellow]Note:[/yellow] {faq_path} not found; using built-in mock FAQ."
     )
     return FAQRetriever.from_markdown(
         FALLBACK_MOCK_FAQ, min_similarity=settings.RAG_MIN_SIMILARITY
@@ -102,6 +102,12 @@ def _make_stores(live: bool, visit_date: Any) -> tuple[Any, Any]:
 
 def _cmd_run_cases(args: argparse.Namespace) -> int:
     settings = get_settings()
+    if args.live and getattr(args, "reset_db", False):
+        pg = PostgresRepository(settings=settings)
+        pg.reset_demo_data(
+            Path("db/postgres/schema.sql"), Path("db/postgres/seed.sql")
+        )
+        console.print("[green]Reset PostgreSQL demo tables to fresh mock seed.[/green]")
     visit_date = settings.target_schedule_date
     use_llm = args.use_llm
     configure_langsmith(settings)
@@ -335,6 +341,12 @@ def _cmd_mermaid(_args: argparse.Namespace) -> int:
 
 def _cmd_simulate(args: argparse.Namespace) -> int:
     settings = get_settings()
+    if args.live and getattr(args, "reset_db", False):
+        pg = PostgresRepository(settings=settings)
+        pg.reset_demo_data(
+            Path("db/postgres/schema.sql"), Path("db/postgres/seed.sql")
+        )
+        console.print("[green]Reset PostgreSQL demo tables to fresh mock seed.[/green]")
     visit_date = settings.target_schedule_date
     configure_langsmith(settings)
     llm = get_chat_model(settings) if args.use_llm else None
@@ -346,11 +358,35 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
         return 1
 
     console.print(f"[bold]Calling {visit.get('customer_name')} ({visit['visit_id']} - {visit['appliance_type']})[/bold]")
-    console.print("Agent: Press 1 to confirm tomorrow's visit, 2 to cancel, 3 to reschedule.")
-    dtmf = input("Your keypad / reply (blank for no answer): ").strip()
-    dtmf_inputs: list[str | None] = [dtmf if dtmf else None]
+    dtmf_inputs: list[str | None] = []
+    chosen_dtmf: str | None = None
+    invalid_tries = 0
+    no_answer_tries = 0
+    while True:
+        console.print("Agent: Press 1 to confirm tomorrow's visit, 2 to cancel, 3 to reschedule.")
+        raw = input("Your keypad / reply (blank for no answer): ").strip()
+        if not raw or raw.lower() in {"no_answer", "timeout", "voicemail"}:
+            dtmf_inputs.append(None)
+            no_answer_tries += 1
+            if no_answer_tries >= settings.MAX_NO_ANSWER_RETRIES:
+                break
+            console.print("[yellow]No answer recorded — retrying...[/yellow]")
+            continue
+        dtmf_inputs.append(raw)
+        if raw in {"1", "2", "3"}:
+            chosen_dtmf = raw
+            break
+        from shramii.agents.detail_agent import is_dnd_request
+
+        if is_dnd_request(raw):
+            break
+        invalid_tries += 1
+        if invalid_tries >= settings.MAX_DTMF_RETRIES:
+            break
+        console.print(f"[yellow]Invalid option '{raw}' — please try again.[/yellow]")
+
     free_text: str | None = None
-    if dtmf in {"1", "3"}:
+    if chosen_dtmf in {"1", "3"}:
         free_text = input("Follow-up (problem, landmark, slot — Hindi/English/Hinglish): ").strip() or None
 
     graph = build_workflow(
@@ -386,10 +422,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cases = sub.add_parser("run-cases", help="Run all 8 mandatory test cases.")
     p_cases.add_argument("--live", action="store_true", help="Persist to live PostgreSQL + MongoDB.")
+    p_cases.add_argument("--reset-db", action="store_true", help="Reset & re-seed PostgreSQL before --live run.")
     p_cases.add_argument("--use-llm", action="store_true", help="Use Groq LLM for extraction & RAG.")
     p_cases.add_argument("--include-happy", action="store_true", help="Also run English & Hindi happy-path visits (total 10).")
     p_cases.add_argument("--json-out", type=str, default=None, help="Optional path to export JSON results.")
     p_cases.set_defaults(func=_cmd_run_cases)
+
+    p_reset = sub.add_parser("reset-db", help="Truncate and re-seed PostgreSQL demo tables.")
+    p_reset.set_defaults(
+        func=lambda _args: (
+            PostgresRepository(settings=get_settings()).reset_demo_data(
+                Path("db/postgres/schema.sql"), Path("db/postgres/seed.sql")
+            )
+            or console.print("[green]PostgreSQL reset to fresh mock seed.[/green]")
+            or 0
+        )
+    )
 
     p_traces = sub.add_parser("demo-traces", help="Send 1 successful and 1 failed trace to LangSmith.")
     p_traces.set_defaults(func=_cmd_demo_traces)

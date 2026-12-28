@@ -44,3 +44,24 @@ def test_rag_escalates_unrelated_question():
     result = retriever.answer_question("Do you sell solar panels in Mars?")
     assert result.matched is False
     assert result.escalated is True
+
+
+def test_rag_escalates_part_quotes_and_unsupported_appliances():
+    from pathlib import Path
+
+    retriever = FAQRetriever.from_file(Path("data/faq_and_prices.md"), min_similarity=0.35)
+    for q in [
+        "What is the compressor replacement price?",
+        "PCB change ka rate kya hai?",
+        "How much for a new motor?",
+        "Do you repair TVs?",
+    ]:
+        result = retriever.answer_question(q, language="en")
+        assert result.matched is False, f"Should abstain for: {q} (got {result})"
+        assert result.escalated is True
+
+    # Ensure markdown bold asterisks & double periods are stripped from fee hints
+    cost_res = retriever.answer_question("How much will the repair cost?", language="en")
+    assert "**" not in cost_res.answer
+    assert ").)." not in cost_res.answer
+

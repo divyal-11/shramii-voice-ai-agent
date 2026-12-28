@@ -33,6 +33,7 @@ Strict rules:
 5. If the customer asks a question (e.g. "How much will the repair cost?"), copy it verbatim into customer_question.
 6. Set missing_fields to any of ["appliance_type", "appliance_problem", "address_landmark", "preferred_slot_code"] that remain unknown after reading both the message and known visit context.
 7. Detect language_detected accurately: "hi" for Devanagari Hindi, "hinglish" for Romanized Hindi mixed with English, or "en" for English.
+8. Always set confidence to a realistic float in [0.0, 1.0] (e.g., 0.92 for clear replies, 0.70 for partial/ambiguous replies); never leave it at 0.0.
 """
 
 DETAIL_PROMPT = ChatPromptTemplate.from_messages(
@@ -71,18 +72,26 @@ _SAFETY_KEYWORDS: tuple[tuple[str, str], ...] = (
 
 _DND_PATTERNS = re.compile(
     r"("
-    r"do\s+not\s+call|don'?t\s+call|stop\s+calling|never\s+call|remove\s+my\s+number|unsubscribe|opt\s*out"
-    r"|call\s+mat\s+kar(?:o|na|iye)?|dobara\s+call\s+mat|phone\s+mat\s+kar(?:o|na)?"
-    r"|कॉल\s+मत\s+कर|दोबारा\s+कॉल\s+न|मुझे\s+कॉल\s+मत\s+कीजिए|फ़ोन\s+मत\s+कर"
+    r"do\s+not\s+call(?:\s+me)?\s+again"
+    r"|don'?t\s+call(?:\s+me)?\s+again"
+    r"|stop\s+calling|never\s+call|remove\s+my\s+number|unsubscribe|opt\s*out"
+    r"|\b(?:do\s+not|don'?t)\s+call\b(?!\s+(?:before|after|until|till|between|at|in|during|today|right\s+now|on|this))"
+    r"|call\s+mat\s+(?:karo|karna|kariye|kijiye)|dobara\s+call\s+mat|phone\s+mat\s+(?:karo|karna|kariye|kijiye)"
+    r"|कॉल\s+मत\s+(?:कर|कीज)|दोबारा\s+कॉल\s+(?:न|मत)|मुझे\s+कॉल\s+मत\s+(?:कर|कीज)|फ़ोन\s+मत\s+(?:कर|कीज)"
     r")",
+    re.IGNORECASE,
+)
+
+_NEGATION_PREFIX = re.compile(
+    r"(?:\b(?:no|not|without|zero|don'?t|do\s+not|never|nahi|nhi|mat|koi)\b|नहीं|मत)\s*(?:\w+\s+){0,2}$",
     re.IGNORECASE,
 )
 
 _CONTRADICTION_CANCEL_PATTERNS = re.compile(
     r"("
-    r"actually,?\s*i\s*(will|won'?t|'ll)?\s*(not|n't)\s+be\s+(home|at\s+home|available)"
-    r"|i\s+(will\s+not|won'?t|am\s+not)\s+(be\s+)?(home|at\s+home|available)"
-    r"|cancel\s+(it|the\s+visit|my\s+visit|tomorrow)"
+    r"actually,?\s*i\s*(?:will|won'?t|'ll)?\s*(?:not|n't)\s+be\s+(?:home|at\s+home|available)"
+    r"|i\s+(?:will\s+not|won'?t|am\s+not)\s+(?:be\s+)?(?:home|at\s+home|available)"
+    r"|cancel\s+(?:it|the\s+visit|my\s+visit|tomorrow)"
     r"|not\s+at\s+home"
     r"|ghar\s+pe\s+nahi|ghar\s+par\s+nahi|nahi\s+rahunga|nahi\s+rahungi|cancel\s+kar"
     r"|घर\s+पर\s+नहीं|रद्द\s+कर"
@@ -103,24 +112,24 @@ _AMBIGUOUS_TIME_PATTERNS = re.compile(
 _SLOT_EXACT_PATTERNS: tuple[tuple[SlotCode, str], ...] = (
     (
         SlotCode.MORNING_1,
-        r"\bmorning_1\b|\b9\s*(?:am|:00)?\s*(?:-|to|se)\s*11\s*(?:am|:00)?\b|\b9\s*am\b|\b10\s*am\b|\b9\s*baje\b|\b10\s*baje\b|सुबह\s*(?:9|10)\s*बजे",
+        r"\bmorning_1\b|\b9(?::\d{2})?\s*(?:am)?\s*(?:-|to|se)\s*11(?::\d{2})?\s*(?:am)?\b|\b(?:9|10)(?::\d{2})?\s*am\b|\b(?:9|10)\s*baje\b|सुबह\s*(?:9|10)\s*बजे",
     ),
     (
         SlotCode.MORNING_2,
-        r"\bmorning_2\b|\b11\s*(?:am|:00)?\s*(?:-|to|se)\s*(?:1|13)\s*(?:pm|:00)?\b|\b11\s*am\b|\b12\s*pm\b|\b11\s*baje\b|\b12\s*baje\b|सुबह\s*11\s*बजे",
+        r"\bmorning_2\b|\b11(?::\d{2})?\s*(?:am)?\s*(?:-|to|se)\s*(?:1|13)(?::\d{2})?\s*(?:pm)?\b|\b11(?::\d{2})?\s*am\b|\b12(?::\d{2})?\s*pm\b|\b(?:11|12)\s*baje\b|सुबह\s*11\s*बजे",
     ),
     (
         SlotCode.AFTERNOON,
-        r"\bafternoon\b|\b(?:2|14)\s*(?:pm|:00)?\s*(?:-|to|se)\s*(?:4|16)\s*(?:pm|:00)?\b|\b2\s*pm\b|\b3\s*pm\b|\b2\s*baje\b|\b3\s*baje\b|दोपहर\s*(?:2|3)\s*बजे",
+        r"\bafternoon\b|\b(?:2|14)(?::\d{2})?\s*(?:pm)?\s*(?:-|to|se)\s*(?:4|16)(?::\d{2})?\s*(?:pm)?\b|\b(?:2|3)(?::\d{2})?\s*pm\b|\b(?:2|3)\s*baje\b|दोपहर\s*(?:2|3)\s*बजे",
     ),
     (
         SlotCode.EVENING,
-        r"\bevening\b|\b(?:4|16)\s*(?:pm|:00)?\s*(?:-|to|se)\s*(?:6|18)\s*(?:pm|:00)?\b|\b4\s*pm\b|\b5\s*pm\b|\b4\s*baje\b|\b5\s*baje\b|\bshaam\b|शाम\s*(?:4|5)\s*बजे",
+        r"\bevening\b|\b(?:4|16)(?::\d{2})?\s*(?:pm)?\s*(?:-|to|se)\s*(?:6|18)(?::\d{2})?\s*(?:pm)?\b|\b(?:4|5)(?::\d{2})?\s*pm\b|\b(?:4|5)\s*baje\b|\bshaam\b|शाम\s*(?:4|5)\s*बजे",
     ),
 )
 
 _QUESTION_PATTERNS = re.compile(
-    r"(\?|how\s+much|what\s+is\s+the\s+(cost|price|charge|fee|warranty)|repair\s+cost|kitna|kitne|kharcha|कितना|कितने)",
+    r"(\?|how\s+much|what\s+is\s+the\s+(?:cost|price|charge|fee|warranty|rate)|repair\s+(?:cost|price|rate|estimate|quote)|kitna|kitne|kharcha|rate\s+kya|कितना|कितने)",
     re.IGNORECASE,
 )
 
@@ -142,10 +151,25 @@ def detect_language(text: str) -> LanguageCode:
     return LanguageCode.EN
 
 
+def _has_unnegated_match(pattern: re.Pattern[str] | str, text: str) -> bool:
+    compiled = re.compile(pattern, re.IGNORECASE) if isinstance(pattern, str) else pattern
+    for m in compiled.finditer(text):
+        prefix = text[max(0, m.start() - 25) : m.start()]
+        if not _NEGATION_PREFIX.search(prefix):
+            return True
+    return False
+
+
+def is_dnd_request(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_DND_PATTERNS.search(text))
+
+
 def _detect_safety_keywords(text: str) -> list[str]:
     hits: list[str] = []
     for label, pattern in _SAFETY_KEYWORDS:
-        if re.search(pattern, text, re.IGNORECASE):
+        if _has_unnegated_match(pattern, text):
             hits.append(label)
     return hits
 
@@ -166,8 +190,8 @@ def _heuristic_extract(
     """Offline fallback extraction used in unit tests when no LLM is passed."""
     language = detect_language(text)
     safety_hits = _detect_safety_keywords(text)
-    is_dnd = bool(_DND_PATTERNS.search(text))
-    is_cancel = bool(_CONTRADICTION_CANCEL_PATTERNS.search(text))
+    is_dnd = is_dnd_request(text)
+    is_cancel = _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, text)
     is_ambiguous = bool(_AMBIGUOUS_TIME_PATTERNS.search(text))
     exact_slot = None if is_ambiguous else _detect_exact_slot(text)
 
@@ -255,16 +279,23 @@ def apply_policy_guardrails(
         data["urgency_level"] = UrgencyLevel.URGENT
 
     # DND opt-out override (TC-08)
-    if data.get("do_not_call") or _DND_PATTERNS.search(raw_text):
+    if data.get("do_not_call") or is_dnd_request(raw_text):
         data["do_not_call"] = True
         data["intent_override"] = IntentOverride.DND
 
-    # Contradiction override (TC-03): pressed 1, then said not home / cancel
-    if not data["do_not_call"] and call_outcome == "confirmed" and _CONTRADICTION_CANCEL_PATTERNS.search(raw_text):
+    # Contradiction override (TC-03): pressed 1, then said not home / cancel (negation-safe)
+    if (
+        not data["do_not_call"]
+        and call_outcome == "confirmed"
+        and _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, raw_text)
+    ):
         data["intent_override"] = IntentOverride.CANCEL
 
     # Ambiguous time guard (TC-04): NEVER silently guess a slot
-    if _AMBIGUOUS_TIME_PATTERNS.search(raw_text) and not _detect_exact_slot(raw_text):
+    has_uncertainty = bool(
+        re.search(r"\b(?:maybe|perhaps|probably|sometime|anytime|shayad)\b|शायद|कभी\s+भी", raw_text, re.IGNORECASE)
+    )
+    if _AMBIGUOUS_TIME_PATTERNS.search(raw_text) and (has_uncertainty or not _detect_exact_slot(raw_text)):
         data["slot_is_ambiguous"] = True
         data["preferred_slot_code"] = None
         data["needs_clarification"] = True
@@ -328,13 +359,16 @@ def run_detail_agent(
         )
 
     if not raw_text:
+        is_reschedule_without_slot = call_outcome == "reschedule_requested"
         extracted = ExtractedVisitDetails(
             language_detected=LanguageCode(state.get("preferred_language", "en")),
             intent_override=IntentOverride.NONE,
             appliance_type=known_appliance,
             appliance_problem=state.get("reported_issue"),
             address_landmark=known_landmark,
+            preferred_slot_raw="no new slot provided" if is_reschedule_without_slot else None,
             preferred_slot_code=SlotCode(original_slot) if call_outcome == "confirmed" and original_slot else None,
+            needs_clarification=is_reschedule_without_slot,
             missing_fields=[
                 f
                 for f, val in [
@@ -346,7 +380,11 @@ def run_detail_agent(
                 if not val
             ],  # type: ignore[arg-type]
             confidence=0.95 if call_outcome == "confirmed" else 0.5,
-            notes="No follow-up free text provided; carried over booking context.",
+            notes=(
+                "Customer pressed 3 to reschedule but provided no preferred slot."
+                if is_reschedule_without_slot
+                else "No follow-up free text provided; carried over booking context."
+            ),
         )
     elif llm is not None:
         structured_llm = llm.with_structured_output(ExtractedVisitDetails)
