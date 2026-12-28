@@ -245,6 +245,83 @@ def test_audit2_issue3_waitlist_savepoint_conflict_preserves_cancellation():
     event_types = {e["event_type"] for e in out["decision_logs"]}
     assert "waitlist_conflict_blocked" in event_types
     assert "waitlist_promoted" not in event_types
+    # Issue 3: customer-facing transcript must NOT claim waitlist assignment succeeded!
+    assert all(
+        "has been assigned to the freed slot" not in str(t.get("message", ""))
+        for t in out["transcript"]
+    )
+    saved = mg.find_session("SES-audit-VISIT-003")
+    assert saved is not None
+    assert all(
+        "has been assigned to the freed slot" not in str(t.get("message", ""))
+        for t in saved["transcript"]
+    )
+
+
+def test_audit3_issue1_multiturn_faq_then_details_confirms_cleanly():
+    from shramii.cli import run_interactive_session
+
+    pg, mg, _ = _make_graph()
+    rag = FAQRetriever.from_file(Path("data/faq_and_prices.md"), min_similarity=0.35)
+    visit = pg.fetch_visit_by_id("VISIT-009")
+    assert visit is not None
+
+    replies = iter(["AC not cooling", "Evening 4 PM to 6 PM"])
+    out = run_interactive_session(
+        visit=visit,
+        dtmf_inputs=["1"],
+        initial_free_text="How much is an AC inspection?",
+        chosen_dtmf="1",
+        prompt_fn=lambda _q: next(replies),
+        schedule_store=pg,
+        log_store=mg,
+        retriever=rag,
+        llm=None,
+        run_id="faq-multiturn",
+        max_dtmf_retries=2,
+        max_no_answer_retries=2,
+    )
+    assert out["decision"]["schedule_status"] == "confirmed"
+    assert out["decision"]["slot_code"] == "EVENING"
+    assert out["requires_human"] is False
+    assert "How much is an AC inspection?" not in (out["extracted_details"]["appliance_problem"] or "")
+    assert "AC not cooling" in (out["extracted_details"]["appliance_problem"] or "")
+    assert len(pg.call_responses) == 1
+    # FAQ answered exactly once, in chronological order before the clarification turns.
+    faq_msgs = [t for t in out["transcript"] if "399" in str(t.get("message", ""))]
+    assert len(faq_msgs) == 1
+    msgs = [t["message"] for t in out["transcript"]]
+    assert msgs.index("How much is an AC inspection?") < msgs.index(faq_msgs[0]["message"]) < msgs.index("AC not cooling") < msgs.index("Evening 4 PM to 6 PM")
+
+
+def test_audit3_issue2_faq_timeout_in_interactive_persists_and_escalates():
+    from shramii.cli import run_interactive_session
+
+    class _TimeoutRAG:
+        def answer_question(self, *_args, **_kwargs):
+            raise TimeoutError("Simulated FAQ timeout")
+
+    pg, mg, _ = _make_graph()
+    visit = pg.fetch_visit_by_id("VISIT-009")
+    assert visit is not None
+
+    out = run_interactive_session(
+        visit=visit,
+        dtmf_inputs=["1"],
+        initial_free_text="How much is an AC inspection?",
+        chosen_dtmf="1",
+        prompt_fn=lambda _q: "",
+        schedule_store=pg,
+        log_store=mg,
+        retriever=_TimeoutRAG(),  # type: ignore[arg-type]
+        llm=None,
+        run_id="faq-timeout",
+        max_dtmf_retries=2,
+        max_no_answer_retries=2,
+    )
+    assert len(pg.call_responses) == 1
+    assert out["requires_human"] is True
+    assert mg.find_session("SES-faq-timeout-VISIT-009") is not None
 
 
 def test_audit2_issue4_test_results_md_matches_json():

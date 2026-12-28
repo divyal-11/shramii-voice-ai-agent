@@ -226,6 +226,7 @@ def build_workflow(
         run_id = state.get("run_id", "run-local")
         session_id = state.get("session_id", f"SES-{state['visit_id']}")
         decision_logs = list(state.get("decision_logs") or [])
+        transcript = [dict(t) for t in (state.get("transcript") or [])]
         updated_decision = dict(decision) if decision else None
         status = state.get("status", "completed")
         requires_human = bool(state.get("requires_human", False))
@@ -287,6 +288,16 @@ def build_workflow(
                                 entry["requires_human"] = True
                                 entry["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
                                 entry["reason"] = tx_result["waitlist_error"]
+                        # Issue 3: never leave a transcript line claiming waitlist assignment succeeded.
+                        import re as _re
+
+                        for turn in transcript:
+                            if turn.get("role") == "agent" and "has been assigned to the freed slot" in str(turn.get("message", "")):
+                                turn["message"] = _re.sub(
+                                    r"\s*Waitlist customer\s+\S+\s+has been assigned to the freed slot\.?",
+                                    "",
+                                    str(turn["message"]),
+                                ).strip()
                 except SlotAlreadyBookedError as exc:
                     waitlist_promotion = None
                     if updated_decision is not None:
@@ -440,7 +451,7 @@ def build_workflow(
                 test_case_id=state.get("test_case_id"),
                 channel="text_sim",
                 language_detected=lang,
-                transcript=state.get("transcript") or [],  # type: ignore[arg-type]
+                transcript=transcript,  # type: ignore[arg-type]
                 extracted_details=(
                     ExtractedVisitDetails.model_validate(extracted)
                     if extracted
@@ -466,6 +477,7 @@ def build_workflow(
             "requires_human": requires_human,
             "human_queue_tag": human_queue_tag,
             "status": status,
+            "transcript": transcript,
             "decision_logs": decision_logs,
         }
 

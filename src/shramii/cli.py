@@ -354,7 +354,7 @@ def run_interactive_session(
     max_dtmf_retries: int,
     max_no_answer_retries: int,
 ) -> dict[str, Any]:
-    """Collect clarification turns WITHOUT premature persistence, then invoke graph ONCE."""
+    """Collect FAQ & clarification turns WITHOUT premature persistence, then invoke graph ONCE."""
     from shramii.agents.detail_agent import run_detail_agent
 
     field_prompts = {
@@ -363,12 +363,103 @@ def run_interactive_session(
         "preferred_slot_code": "Which time slot do you prefer? (MORNING_1 9-11 AM, MORNING_2 11 AM-1 PM, AFTERNOON 2-4 PM, EVENING 4-6 PM)",
     }
 
-    combined_text = initial_free_text
-    clarification_turns: list[dict[str, Any]] = []
+    detail_parts: list[str] = []
+    chronological_turns: list[dict[str, Any]] = []
+    faq_lookups_collected: list[dict[str, Any]] = []
+    preview_rag_escalated = False
+
+    current_turn_text = (initial_free_text or "").strip() or None
     if chosen_dtmf in {"1", "3"}:
         call_outcome = "confirmed" if chosen_dtmf == "1" else "reschedule_requested"
-        last_answered_question: str | None = None
-        for _ in range(2):
+        for _ in range(3):
+            if current_turn_text:
+                chronological_turns.append(
+                    {
+                        "role": "customer",
+                        "message": current_turn_text,
+                        "dtmf_key": None,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+
+            # Inspect the latest turn independently so an answered FAQ-only question
+            # never gets glued onto later repair details or re-queried.
+            turn_preview = (
+                run_detail_agent(
+                    {
+                        "run_id": run_id,
+                        "session_id": f"PREVIEW-{visit['visit_id']}",
+                        "visit_id": visit["visit_id"],
+                        "customer_id": visit["customer_id"],
+                        "call_outcome": call_outcome,
+                        "appliance_type": visit["appliance_type"],
+                        "original_slot_code": visit["original_slot_code"],
+                        "address_landmark": visit.get("address_landmark"),
+                        "preferred_language": visit.get("preferred_language", "en"),
+                        "reported_issue": visit.get("reported_issue"),
+                        "free_text_reply": current_turn_text,
+                    },
+                    llm=llm,
+                )
+                if current_turn_text
+                else None
+            )
+            turn_ext = (turn_preview or {}).get("extracted_details") or {}
+            turn_question = (turn_ext.get("customer_question") or "").strip()
+            is_faq_only_turn = bool(
+                current_turn_text
+                and turn_question
+                and not turn_ext.get("appliance_problem")
+                and not turn_ext.get("safety_hazard")
+                and not turn_ext.get("do_not_call")
+                and turn_ext.get("intent_override") in {None, "none"}
+                and not turn_ext.get("preferred_slot_code")
+                and not turn_ext.get("slot_is_ambiguous")
+            )
+
+            if turn_question:
+                try:
+                    faq_res = retriever.answer_question(
+                        turn_question,
+                        language=turn_ext.get("language_detected", "en"),
+                        llm=llm,
+                    )
+                    faq_dict = faq_res.model_dump(mode="json")
+                except Exception as exc:
+                    # Issue 2: never crash before persisting the customer's call response.
+                    faq_dict = {
+                        "query": turn_question,
+                        "matched": False,
+                        "score": 0.0,
+                        "sources": [],
+                        "answer": (
+                            "I couldn't check our FAQ right now due to a temporary system issue. "
+                            "I am passing your question to a human specialist."
+                        ),
+                        "escalated": True,
+                    }
+                    preview_rag_escalated = True
+                    console.print(f"[yellow]FAQ lookup error ({type(exc).__name__}); escalating to human.[/yellow]")
+                faq_lookups_collected.append(faq_dict)
+                console.print(f"Agent (FAQ): {faq_dict['answer']}")
+                chronological_turns.append(
+                    {
+                        "role": "agent",
+                        "message": faq_dict["answer"],
+                        "dtmf_key": None,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+                if faq_dict["escalated"]:
+                    preview_rag_escalated = True
+                    if current_turn_text and not detail_parts:
+                        detail_parts.append(current_turn_text)
+                    break
+
+            if current_turn_text and not is_faq_only_turn:
+                detail_parts.append(current_turn_text)
+
+            combined_details = ". ".join(detail_parts) if detail_parts else None
             preview = run_detail_agent(
                 {
                     "run_id": run_id,
@@ -380,8 +471,8 @@ def run_interactive_session(
                     "original_slot_code": visit["original_slot_code"],
                     "address_landmark": visit.get("address_landmark"),
                     "preferred_language": visit.get("preferred_language", "en"),
-                    "reported_issue": visit.get("reported_issue"),
-                    "free_text_reply": combined_text,
+                    "reported_issue": None,
+                    "free_text_reply": combined_details,
                 },
                 llm=llm,
             )
@@ -393,31 +484,12 @@ def run_interactive_session(
                 or extracted.get("intent_override") == "cancel"
             ):
                 break
-            question = (extracted.get("customer_question") or "").strip()
-            if question and question != last_answered_question:
-                faq_res = retriever.answer_question(
-                    question,
-                    language=extracted.get("language_detected", "en"),
-                    llm=llm,
-                )
-                last_answered_question = question
-                console.print(f"Agent (FAQ): {faq_res.answer}")
-                clarification_turns.append(
-                    {
-                        "role": "agent",
-                        "message": faq_res.answer,
-                        "dtmf_key": None,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    }
-                )
-                if faq_res.escalated:
-                    break
             missing = [f for f in (extracted.get("missing_fields") or []) if f in field_prompts]
             if not missing and not extracted.get("needs_clarification"):
                 break
             ask_field = missing[0] if missing else "preferred_slot_code"
             q_text = field_prompts[ask_field]
-            clarification_turns.append(
+            chronological_turns.append(
                 {
                     "role": "agent",
                     "message": q_text,
@@ -428,16 +500,9 @@ def run_interactive_session(
             extra = str(prompt_fn(q_text)).strip()
             if not extra:
                 break
-            clarification_turns.append(
-                {
-                    "role": "customer",
-                    "message": extra,
-                    "dtmf_key": None,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            combined_text = f"{combined_text}. {extra}" if combined_text else extra
+            current_turn_text = extra
 
+    final_free_text = ". ".join(detail_parts) if detail_parts else None
     graph = build_workflow(
         schedule_store=schedule_store,
         log_store=log_store,
@@ -446,32 +511,39 @@ def run_interactive_session(
         max_dtmf_retries=max_dtmf_retries,
         max_no_answer_retries=max_no_answer_retries,
     )
-    out = graph.invoke(
-        _initial_state_from_visit(
-            visit,
-            run_id=run_id,
-            test_case_id="INTERACTIVE",
-            dtmf_inputs=dtmf_inputs,
-            free_text_reply=combined_text,
-        )
+    init_state = _initial_state_from_visit(
+        visit,
+        run_id=run_id,
+        test_case_id="INTERACTIVE",
+        dtmf_inputs=dtmf_inputs,
+        free_text_reply=final_free_text,
     )
+    if preview_rag_escalated and not final_free_text:
+        init_state["free_text_reply"] = initial_free_text
+    out = graph.invoke(init_state)
 
-    # Preserve individual clarification turns inside the single saved Mongo session transcript.
-    if clarification_turns:
+    # Rebuild transcript in true chronological order (calling -> FAQ/clarification turns -> final reply)
+    # and store answered FAQ lookups in the single saved MongoDB session.
+    if chronological_turns:
         base_turns = list(out.get("transcript") or [])
-        insert_at = max(0, len(base_turns) - 1)
+        calling_prefix = [t for t in base_turns[:3]]
+        final_tail = [base_turns[-1]] if len(base_turns) > 3 and base_turns[-1].get("role") == "agent" else []
         merged = [
             {**t, "turn": idx}
             for idx, t in enumerate(
-                base_turns[:insert_at] + clarification_turns + base_turns[insert_at:],
+                calling_prefix + chronological_turns + final_tail,
                 start=1,
             )
         ]
         out["transcript"] = merged
+        if faq_lookups_collected and not out.get("rag_lookups"):
+            out["rag_lookups"] = faq_lookups_collected
         session_id = f"SES-{run_id}-{visit['visit_id']}"
         saved = log_store.find_session(session_id) if log_store is not None else None
         if saved is not None:
             saved["transcript"] = merged
+            if faq_lookups_collected and not saved.get("rag_lookups"):
+                saved["rag_lookups"] = faq_lookups_collected
             log_store.save_call_session(saved)
     return out
 
