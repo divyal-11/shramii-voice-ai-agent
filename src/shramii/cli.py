@@ -339,14 +339,145 @@ def _cmd_mermaid(_args: argparse.Namespace) -> int:
     return 0
 
 
+def run_interactive_session(
+    *,
+    visit: dict[str, Any],
+    dtmf_inputs: list[str | None],
+    initial_free_text: str | None,
+    chosen_dtmf: str | None,
+    prompt_fn: Any,
+    schedule_store: Any,
+    log_store: Any,
+    retriever: FAQRetriever,
+    llm: Any | None,
+    run_id: str,
+    max_dtmf_retries: int,
+    max_no_answer_retries: int,
+) -> dict[str, Any]:
+    """Collect clarification turns WITHOUT premature persistence, then invoke graph ONCE."""
+    from shramii.agents.detail_agent import run_detail_agent
+
+    field_prompts = {
+        "appliance_problem": "What is the appliance problem?",
+        "address_landmark": "What is your nearest address landmark?",
+        "preferred_slot_code": "Which time slot do you prefer? (MORNING_1 9-11 AM, MORNING_2 11 AM-1 PM, AFTERNOON 2-4 PM, EVENING 4-6 PM)",
+    }
+
+    combined_text = initial_free_text
+    clarification_turns: list[dict[str, Any]] = []
+    if chosen_dtmf in {"1", "3"}:
+        call_outcome = "confirmed" if chosen_dtmf == "1" else "reschedule_requested"
+        last_answered_question: str | None = None
+        for _ in range(2):
+            preview = run_detail_agent(
+                {
+                    "run_id": run_id,
+                    "session_id": f"PREVIEW-{visit['visit_id']}",
+                    "visit_id": visit["visit_id"],
+                    "customer_id": visit["customer_id"],
+                    "call_outcome": call_outcome,
+                    "appliance_type": visit["appliance_type"],
+                    "original_slot_code": visit["original_slot_code"],
+                    "address_landmark": visit.get("address_landmark"),
+                    "preferred_language": visit.get("preferred_language", "en"),
+                    "reported_issue": visit.get("reported_issue"),
+                    "free_text_reply": combined_text,
+                },
+                llm=llm,
+            )
+            extracted = preview.get("extracted_details") or {}
+            if (
+                preview.get("error")
+                or extracted.get("safety_hazard")
+                or extracted.get("do_not_call")
+                or extracted.get("intent_override") == "cancel"
+            ):
+                break
+            question = (extracted.get("customer_question") or "").strip()
+            if question and question != last_answered_question:
+                faq_res = retriever.answer_question(
+                    question,
+                    language=extracted.get("language_detected", "en"),
+                    llm=llm,
+                )
+                last_answered_question = question
+                console.print(f"Agent (FAQ): {faq_res.answer}")
+                clarification_turns.append(
+                    {
+                        "role": "agent",
+                        "message": faq_res.answer,
+                        "dtmf_key": None,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+                if faq_res.escalated:
+                    break
+            missing = [f for f in (extracted.get("missing_fields") or []) if f in field_prompts]
+            if not missing and not extracted.get("needs_clarification"):
+                break
+            ask_field = missing[0] if missing else "preferred_slot_code"
+            q_text = field_prompts[ask_field]
+            clarification_turns.append(
+                {
+                    "role": "agent",
+                    "message": q_text,
+                    "dtmf_key": None,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            extra = str(prompt_fn(q_text)).strip()
+            if not extra:
+                break
+            clarification_turns.append(
+                {
+                    "role": "customer",
+                    "message": extra,
+                    "dtmf_key": None,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+            combined_text = f"{combined_text}. {extra}" if combined_text else extra
+
+    graph = build_workflow(
+        schedule_store=schedule_store,
+        log_store=log_store,
+        rag_retriever=retriever,
+        llm=llm,
+        max_dtmf_retries=max_dtmf_retries,
+        max_no_answer_retries=max_no_answer_retries,
+    )
+    out = graph.invoke(
+        _initial_state_from_visit(
+            visit,
+            run_id=run_id,
+            test_case_id="INTERACTIVE",
+            dtmf_inputs=dtmf_inputs,
+            free_text_reply=combined_text,
+        )
+    )
+
+    # Preserve individual clarification turns inside the single saved Mongo session transcript.
+    if clarification_turns:
+        base_turns = list(out.get("transcript") or [])
+        insert_at = max(0, len(base_turns) - 1)
+        merged = [
+            {**t, "turn": idx}
+            for idx, t in enumerate(
+                base_turns[:insert_at] + clarification_turns + base_turns[insert_at:],
+                start=1,
+            )
+        ]
+        out["transcript"] = merged
+        session_id = f"SES-{run_id}-{visit['visit_id']}"
+        saved = log_store.find_session(session_id) if log_store is not None else None
+        if saved is not None:
+            saved["transcript"] = merged
+            log_store.save_call_session(saved)
+    return out
+
+
 def _cmd_simulate(args: argparse.Namespace) -> int:
     settings = get_settings()
-    if args.live and getattr(args, "reset_db", False):
-        pg = PostgresRepository(settings=settings)
-        pg.reset_demo_data(
-            Path("db/postgres/schema.sql"), Path("db/postgres/seed.sql")
-        )
-        console.print("[green]Reset PostgreSQL demo tables to fresh mock seed.[/green]")
     visit_date = settings.target_schedule_date
     configure_langsmith(settings)
     llm = get_chat_model(settings) if args.use_llm else None
@@ -397,55 +528,21 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     if chosen_dtmf in {"1", "3"}:
         free_text = input("Follow-up (problem, landmark, slot — Hindi/English/Hinglish): ").strip() or None
 
-    graph = build_workflow(
+    run_id = f"sim-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    out = run_interactive_session(
+        visit=visit,
+        dtmf_inputs=dtmf_inputs,
+        initial_free_text=free_text,
+        chosen_dtmf=chosen_dtmf,
+        prompt_fn=lambda q: input(f"Agent: {q}\nYou: "),
         schedule_store=schedule_store,
         log_store=log_store,
-        rag_retriever=retriever,
+        retriever=retriever,
         llm=llm,
+        run_id=run_id,
+        max_dtmf_retries=settings.MAX_DTMF_RETRIES,
+        max_no_answer_retries=settings.MAX_NO_ANSWER_RETRIES,
     )
-    run_id = f"sim-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
-    out = graph.invoke(
-        _initial_state_from_visit(
-            visit,
-            run_id=run_id,
-            test_case_id="INTERACTIVE",
-            dtmf_inputs=dtmf_inputs,
-            free_text_reply=free_text,
-        )
-    )
-
-    # Issue 7: bounded clarification loop when details/preferred slot are still missing.
-    field_prompts = {
-        "appliance_problem": "What is the appliance problem?",
-        "address_landmark": "What is your nearest address landmark?",
-        "preferred_slot_code": "Which time slot do you prefer? (MORNING_1 9-11 AM, MORNING_2 11 AM-1 PM, AFTERNOON 2-4 PM, EVENING 4-6 PM)",
-    }
-    for _ in range(2):
-        extracted = out.get("extracted_details") or {}
-        if (
-            chosen_dtmf not in {"1", "3"}
-            or extracted.get("safety_hazard")
-            or extracted.get("do_not_call")
-            or extracted.get("intent_override") == "cancel"
-        ):
-            break
-        missing = [f for f in (extracted.get("missing_fields") or []) if f in field_prompts]
-        if not missing and not extracted.get("needs_clarification"):
-            break
-        prompt_text = field_prompts.get(missing[0], field_prompts["preferred_slot_code"])
-        extra = input(f"Agent: {prompt_text}\nYou: ").strip()
-        if not extra:
-            break
-        free_text = f"{free_text}. {extra}" if free_text else extra
-        out = graph.invoke(
-            _initial_state_from_visit(
-                visit,
-                run_id=run_id,
-                test_case_id="INTERACTIVE",
-                dtmf_inputs=dtmf_inputs,
-                free_text_reply=free_text,
-            )
-        )
 
     console.print("\n[bold cyan]Conversation Summary[/bold cyan]")
     for turn in out.get("transcript") or []:

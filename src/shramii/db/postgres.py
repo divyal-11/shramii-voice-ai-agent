@@ -353,8 +353,14 @@ class PostgresRepository:
         extracted: dict[str, Any] | None,
         waitlist_promotion: dict[str, Any] | None,
         schedule_to_visit_status: dict[str, str],
-    ) -> None:
-        """Persist all related PostgreSQL workflow updates inside ONE atomic transaction."""
+    ) -> dict[str, Any]:
+        """Persist all related PostgreSQL workflow updates inside ONE atomic transaction.
+
+        Waitlist conflicts are caught locally at the nested savepoint so the main
+        cancellation/reschedule update still commits cleanly.
+        """
+        waitlist_promoted = False
+        waitlist_error: str | None = None
         with self._connect() as conn:
             try:
                 with conn.cursor() as cur:
@@ -452,37 +458,50 @@ class PostgresRepository:
                         )
 
                     if waitlist_promotion:
-                        # Savepoint so a concurrent waitlist collision never rolls back the main visit update.
-                        with conn.transaction():
-                            cur.execute(
-                                """
-                                INSERT INTO final_schedule (
-                                    run_id, is_current, visit_date, technician_id, slot_code,
-                                    visit_id, waitlist_id, customer_id, schedule_status,
-                                    source_type, urgency, reason, human_queue_tag
+                        # Catch UniqueViolation locally inside the savepoint so a concurrent
+                        # waitlist conflict never rolls back the main cancellation/reschedule.
+                        try:
+                            with conn.transaction():
+                                cur.execute(
+                                    """
+                                    INSERT INTO final_schedule (
+                                        run_id, is_current, visit_date, technician_id, slot_code,
+                                        visit_id, waitlist_id, customer_id, schedule_status,
+                                        source_type, urgency, reason, human_queue_tag
+                                    )
+                                    VALUES (%s, TRUE, %s, %s, %s, NULL, %s, %s, 'waitlist_assigned', 'waitlist', %s, %s, NULL)
+                                    """,
+                                    (
+                                        run_id,
+                                        visit_date,
+                                        waitlist_promotion.get("technician_id"),
+                                        waitlist_promotion.get("slot_code"),
+                                        waitlist_promotion.get("waitlist_id"),
+                                        waitlist_promotion["customer_id"],
+                                        waitlist_promotion.get("urgency", "normal"),
+                                        waitlist_promotion["reason"],
+                                    ),
                                 )
-                                VALUES (%s, TRUE, %s, %s, %s, NULL, %s, %s, 'waitlist_assigned', 'waitlist', %s, %s, NULL)
-                                """,
-                                (
-                                    run_id,
-                                    visit_date,
-                                    waitlist_promotion.get("technician_id"),
-                                    waitlist_promotion.get("slot_code"),
-                                    waitlist_promotion.get("waitlist_id"),
-                                    waitlist_promotion["customer_id"],
-                                    waitlist_promotion.get("urgency", "normal"),
-                                    waitlist_promotion["reason"],
-                                ),
-                            )
-                            cur.execute(
-                                """
-                                UPDATE waiting_list
-                                SET waitlist_status = 'assigned', updated_at = NOW()
-                                WHERE waitlist_id = %s
-                                """,
-                                (waitlist_promotion["waitlist_id"],),
+                                cur.execute(
+                                    """
+                                    UPDATE waiting_list
+                                    SET waitlist_status = 'assigned', updated_at = NOW()
+                                    WHERE waitlist_id = %s
+                                    """,
+                                    (waitlist_promotion["waitlist_id"],),
+                                )
+                            waitlist_promoted = True
+                        except errors.UniqueViolation as exc:
+                            waitlist_promoted = False
+                            waitlist_error = (
+                                f"Waitlist promotion conflict rolled back savepoint "
+                                f"(main booking update preserved): {exc}"
                             )
                 conn.commit()
+                return {
+                    "waitlist_promoted": waitlist_promoted,
+                    "waitlist_error": waitlist_error,
+                }
             except errors.UniqueViolation as exc:
                 conn.rollback()
                 raise SlotAlreadyBookedError(

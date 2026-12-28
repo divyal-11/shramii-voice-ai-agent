@@ -139,3 +139,125 @@ def test_bug5_offline_rag_abstains_on_irrelevant_faq_matches():
     # Ensure legitimate questions still answer cleanly
     fee = rag.answer_question("What is the AC inspection fee?", language="en")
     assert fee.matched is True and fee.escalated is False and "399" in fee.answer
+
+
+def test_audit2_issue1_interactive_clarification_persists_once():
+    from shramii.cli import run_interactive_session
+
+    pg, mg, _ = _make_graph()
+    rag = FAQRetriever.from_file(Path("data/faq_and_prices.md"), min_similarity=0.35)
+    visit = pg.fetch_visit_by_id("VISIT-004")
+    assert visit is not None
+
+    prompts_seen: list[str] = []
+    replies = iter(["Evening 4 PM to 6 PM"])
+    out = run_interactive_session(
+        visit=visit,
+        dtmf_inputs=["3"],
+        initial_free_text="AC leaking near City Park.",
+        chosen_dtmf="3",
+        prompt_fn=lambda q: (prompts_seen.append(q), next(replies))[1],
+        schedule_store=pg,
+        log_store=mg,
+        retriever=rag,
+        llm=None,
+        run_id="clarify-once",
+        max_dtmf_retries=2,
+        max_no_answer_retries=2,
+    )
+    # Exactly ONE call_responses row persisted for keypad '3'
+    assert len(pg.call_responses) == 1
+    assert pg.call_responses[0]["attempt_number"] == 1
+    assert pg.call_responses[0]["dtmf_key"] == "3"
+    # Rescheduled cleanly to EVENING after clarification (only 1 final_schedule row for VISIT-004)
+    assert out["decision"]["schedule_status"] == "rescheduled"
+    assert out["decision"]["slot_code"] == "EVENING"
+    v4_rows = [r for r in pg.final_schedule if r.get("visit_id") == "VISIT-004"]
+    assert len(v4_rows) == 1
+    # Individual clarification turn preserved in saved Mongo transcript
+    saved = mg.find_session("SES-clarify-once-VISIT-004")
+    assert saved is not None
+    assert any("Evening 4 PM to 6 PM" == t["message"] for t in saved["transcript"])
+    assert any("Which time slot" in t["message"] for t in saved["transcript"])
+
+
+def test_audit2_issue2_faq_question_not_treated_as_appliance_problem():
+    from shramii.agents.detail_agent import run_detail_agent
+
+    out = run_detail_agent(
+        {
+            "run_id": "faq-only",
+            "session_id": "SES-faq",
+            "visit_id": "VISIT-009",
+            "customer_id": "CUST-009",
+            "call_outcome": "confirmed",
+            "appliance_type": "AC",
+            "original_slot_code": "EVENING",
+            "address_landmark": None,
+            "free_text_reply": "How much is an AC inspection?",
+        }
+    )
+    d = out["extracted_details"]
+    assert d["customer_question"] == "How much is an AC inspection?"
+    assert d["appliance_problem"] is None
+    assert "appliance_problem" in d["missing_fields"]
+
+
+def test_audit2_issue3_waitlist_savepoint_conflict_preserves_cancellation():
+    class _ConflictStore(InMemoryScheduleStore):
+        def apply_workflow_outcome_atomic(self, **kwargs):
+            # Simulate savepoint catching UniqueViolation on waitlist ONLY while preserving cancel
+            super().record_call_response(kwargs["call_records"][0])
+            super().insert_final_schedule_entry(
+                {
+                    "run_id": kwargs["run_id"],
+                    "visit_date": kwargs["visit_date"],
+                    "technician_id": None,
+                    "slot_code": None,
+                    "visit_id": kwargs["visit_id"],
+                    "waitlist_id": None,
+                    "customer_id": kwargs["customer_id"],
+                    "schedule_status": "cancelled",
+                    "source_type": "existing_visit",
+                    "urgency": "normal",
+                    "reason": kwargs["decision"]["reason"],
+                    "human_queue_tag": None,
+                }
+            )
+            return {
+                "waitlist_promoted": False,
+                "waitlist_error": "Waitlist promotion conflict rolled back savepoint (main booking update preserved)",
+            }
+
+    seed = build_mock_seed(TOMORROW)
+    pg = _ConflictStore(
+        technicians=seed["technicians"],
+        visits=seed["visits"],
+        waiting_list=seed["waiting_list"],
+    )
+    mg = InMemoryLogStore()
+    rag = FAQRetriever.from_file(Path("data/faq_and_prices.md"), min_similarity=0.35)
+    graph = build_workflow(schedule_store=pg, log_store=mg, rag_retriever=rag, llm=None)
+
+    out = _run(graph, pg, "VISIT-003", ["1"], "Actually, I will not be home")
+    assert out["decision"]["schedule_status"] == "cancelled"
+    assert out["waitlist_promotion"] is None
+    event_types = {e["event_type"] for e in out["decision_logs"]}
+    assert "waitlist_conflict_blocked" in event_types
+    assert "waitlist_promoted" not in event_types
+
+
+def test_audit2_issue4_test_results_md_matches_json():
+    import json
+
+    rows = json.loads(Path("docs/test_case_results.json").read_text(encoding="utf-8"))
+    md = Path("docs/test_case_results.md").read_text(encoding="utf-8")
+    for row in rows:
+        cid = row["case_id"]
+        ext = row["extracted_details"]
+        if ext is not None:
+            conf_str = f"`{ext['confidence']:.2f}`"
+            matching_lines = [ln for ln in md.splitlines() if ln.startswith(f"| **{cid}** |")]
+            assert matching_lines, f"Missing row for {cid} in docs/test_case_results.md"
+            assert conf_str in matching_lines[0], f"Confidence mismatch for {cid}: expected {conf_str} in {matching_lines[0]}"
+

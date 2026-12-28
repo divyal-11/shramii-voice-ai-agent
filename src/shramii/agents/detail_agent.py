@@ -34,6 +34,7 @@ Strict rules:
 6. Set missing_fields to any of ["appliance_type", "appliance_problem", "address_landmark", "preferred_slot_code"] that remain unknown after reading both the message and known visit context.
 7. Detect language_detected accurately: "hi" for Devanagari Hindi, "hinglish" for Romanized Hindi mixed with English, or "en" for English.
 8. Always set confidence to a realistic float in [0.0, 1.0] (e.g., 0.92 for clear replies, 0.70 for partial/ambiguous replies); never leave it at 0.0.
+9. If the message is only a question (e.g., "How much is an AC inspection?"), copy it into customer_question and leave appliance_problem as null — NEVER put a question into appliance_problem.
 """
 
 DETAIL_PROMPT = ChatPromptTemplate.from_messages(
@@ -200,6 +201,15 @@ def _detect_exact_slot(text: str) -> SlotCode | None:
     return None
 
 
+_PROBLEM_HINT_PATTERNS = re.compile(
+    r"\b(not\s+cooling|not\s+working|not\s+heating|not\s+spinning|leak(?:ing|s)?|drip(?:ping)?|"
+    r"noise|noisy|broken|smell|smoke|spark(?:s|ing)?|shock|block(?:ed)?|clog(?:ged)?|trip(?:ping)?|"
+    r"frost|seal|flow|drain|service|issue|problem|fault|error|power|heat(?:ing)?|kharab|kharaab|"
+    r"jal(?:ne)?|dhua|chingari)\b|लीक|खराब|आवाज़|गंध|धुआं|चिंगारी|बंद|जाम",
+    re.IGNORECASE,
+)
+
+
 def _heuristic_extract(
     text: str,
     *,
@@ -232,16 +242,19 @@ def _heuristic_extract(
         intent = IntentOverride.RESCHEDULE
 
     question = text.strip() if _QUESTION_PATTERNS.search(text) else None
+    is_question_only = bool(question) and not _PROBLEM_HINT_PATTERNS.search(text)
 
     landmark = fallback_landmark
     lm_match = re.search(r"\b(?:near|opposite|opp\.?|behind|paas)\s+([A-Za-z0-9\s,'-]{3,45})", text, re.IGNORECASE)
     if lm_match:
         landmark = lm_match.group(0).strip(" .,")
 
+    problem_text = None if (not text.strip() or is_question_only or is_dnd) else text.strip()
+
     missing: list[str] = []
     if not appliance:
         missing.append("appliance_type")
-    if not text.strip():
+    if not problem_text:
         missing.append("appliance_problem")
     if not landmark:
         missing.append("address_landmark")
@@ -252,7 +265,7 @@ def _heuristic_extract(
         language_detected=language,
         intent_override=intent,
         appliance_type=appliance,
-        appliance_problem=text.strip() or None,
+        appliance_problem=problem_text,
         address_landmark=landmark,
         preferred_slot_raw=text.strip() if (is_ambiguous or exact_slot) else None,
         preferred_slot_code=exact_slot,

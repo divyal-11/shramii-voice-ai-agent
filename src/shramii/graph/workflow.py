@@ -246,7 +246,7 @@ def build_workflow(
             # Atomic transaction when supported (Issue 10: all Postgres writes commit or rollback together).
             if hasattr(schedule_store, "apply_workflow_outcome_atomic"):
                 try:
-                    schedule_store.apply_workflow_outcome_atomic(
+                    tx_result = schedule_store.apply_workflow_outcome_atomic(
                         run_id=run_id,
                         visit_date=visit_date_str,
                         visit_id=state["visit_id"],
@@ -259,6 +259,34 @@ def build_workflow(
                         waitlist_promotion=waitlist_promotion,
                         schedule_to_visit_status=_SCHEDULE_TO_VISIT_STATUS,
                     )
+                    if tx_result and tx_result.get("waitlist_error"):
+                        failed_promo = waitlist_promotion
+                        waitlist_promotion = None
+                        decision_logs.append(
+                            {
+                                "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
+                                "session_id": session_id,
+                                "run_id": run_id,
+                                "visit_id": None,
+                                "waitlist_id": (failed_promo or {}).get("waitlist_id"),
+                                "customer_id": (failed_promo or {}).get("customer_id", state["customer_id"]),
+                                "agent_name": "supervisor",
+                                "event_type": "waitlist_conflict_blocked",
+                                "requires_human": True,
+                                "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
+                                "urgency": "normal",
+                                "reason": tx_result["waitlist_error"],
+                                "payload": failed_promo or {},
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+                        # Mark prior optimistic waitlist_promoted log so audit trail stays accurate.
+                        for entry in decision_logs:
+                            if entry.get("event_type") == "waitlist_promoted":
+                                entry["event_type"] = "waitlist_promotion_aborted"
+                                entry["requires_human"] = True
+                                entry["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
+                                entry["reason"] = tx_result["waitlist_error"]
                 except SlotAlreadyBookedError as exc:
                     waitlist_promotion = None
                     if updated_decision is not None:
@@ -434,6 +462,7 @@ def build_workflow(
 
         return {
             "decision": updated_decision,
+            "waitlist_promotion": waitlist_promotion,
             "requires_human": requires_human,
             "human_queue_tag": human_queue_tag,
             "status": status,

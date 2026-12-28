@@ -9,7 +9,7 @@
 | **1:15 – 1:55** | Run Postgres `queries.sql` query 1 + uncomment duplicate-insert error; run Mongo `queries.js` (filter by latest `run_id` if multiple runs exist) | Show tomorrow's schedule ordered by technician + Postgres rejecting double-booking (`UniqueViolation`). Note `--reset-db` resets Postgres only; MongoDB preserves full audit history across runs. Show one MongoDB `call_sessions` document + `{ requires_human: true }` query. |
 | **1:55 – 2:25** | Open LangSmith UI (`shramii-voice-agent`) | Show **1 successful trace** (Hindi happy path through Groq) and **1 failed trace** (controlled error captured cleanly with traceback). |
 | **2:25 – 2:45** | Open [docs/integration_design.pdf](integration_design.pdf) & [data/finetuning_samples.jsonl](../data/finetuning_samples.jsonl) | Highlight APIs, signed webhooks, atomic DB transactions, DLQ/retry failure handling, and the 10 Hindi/English/Hinglish fine-tuning samples. |
-| **2:45 – 3:00** | Close on `pytest -v` output (**`34 passed`**) | Summarize reliability: LLM for language understanding, deterministic guardrails + atomic Postgres unique constraints for safety & correctness. |
+| **2:45 – 3:00** | Close on `pytest -v` output (**`38 passed`**) | Summarize reliability: LLM for language understanding, deterministic guardrails + atomic Postgres unique constraints (with waitlist savepoint) for safety & correctness. |
 
 ---
 
