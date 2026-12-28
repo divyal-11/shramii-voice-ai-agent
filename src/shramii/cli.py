@@ -28,7 +28,7 @@ from shramii.test_scenarios import (
     build_mock_seed,
 )
 
-console = Console(width=140)
+console = Console()
 
 
 def _load_retriever(settings: Any) -> FAQRetriever:
