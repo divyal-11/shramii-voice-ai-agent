@@ -14,7 +14,7 @@ python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 .\.venv\Scripts\pip install --no-deps -e .
 ```
-*(Optional: install `sentence-transformers` for dense multilingual embeddings; without it, the RAG module uses bilingual BM25 + synonym expansion cleanly.)*
+*(Default retrieval uses bilingual BM25 + synonym expansion with zero heavy ML downloads. Optional dense multilingual embeddings: `pip install -e ".[dense]"`.)*
 
 ### 2. Environment Variables
 ```powershell
@@ -95,7 +95,7 @@ docker compose up -d
 | **TC-07** | Asks `"How much will the repair cost?"` | FAQ lists inspection fee only; RAG explicitly abstains and passes to `human_handoff` (`unknown_pricing`). |
 | **TC-08** | Says `"Do not call me again"` | Persists `customers.do_not_call = TRUE` in Postgres; stops future outreach (`dnd_opted_out`). |
 
-Live outputs are exported to [docs/test_case_results.json](docs/test_case_results.json).
+Live outputs are exported to [docs/test_case_results.json](docs/test_case_results.json) (readable summary: [docs/test_case_results.md](docs/test_case_results.md)).
 
 ---
 
@@ -113,7 +113,7 @@ Project: `shramii-voice-agent`
 ## Project Structure & Documentation
 
 - [docs/CONTRACT.md](docs/CONTRACT.md) — shared DB, enum, slot-code, env-var, JSON, and FAQ contract
-- [docs/integration_design.md](docs/integration_design.md) — **1-page Integration Design** (APIs, webhooks, tables, failure handling)
+- [docs/integration_design.md](docs/integration_design.md) & [docs/integration_design.pdf](docs/integration_design.pdf) — **1-page Integration Design** (APIs, webhooks, tables, failure handling)
 - [docs/flow_diagram.md](docs/flow_diagram.md) — LangGraph Mermaid flow diagram
 - [docs/demo_guide.md](docs/demo_guide.md) — **3-minute demo video script** + **20-minute review cheat sheet**
 - [data/faq_and_prices.md](data/faq_and_prices.md) — mock FAQ & inspection fee list (no exact repair quotes)

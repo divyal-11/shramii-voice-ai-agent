@@ -1,19 +1,17 @@
 # Shramii AI Repair Visit Coordinator — Shared Contract (`v1.0`)
 
-This document is the **single source of truth** shared between **Antigravity** and **Codex** working simultaneously in `C:\Users\divya\Projects\sharmii`.
+This document is the **canonical architecture and data contract** for the Shramii AI Repair Visit Coordinator in `C:\Users\divya\Projects\sharmii`.
 
-> Note on naming: the folder is `sharmii`, while the product/project spelling in code, databases, and docs is **Shramii** (from the assignment PDF). All data is **mock data only**.
+> Note on naming: the folder is `sharmii`, while the product/project spelling in code, databases, and docs is **Shramii**. All data is **mock data only**.
 
 ---
 
-## 1. File Ownership Split
+## 1. Repository Layout
 
-| Owner | Files / Directories | Do NOT touch |
+| Area | Paths | Responsibility |
 |---|---|---|
-| **Antigravity** | `src/`, `tests/`, `pyproject.toml`, `requirements.txt`, `.gitignore`, `.env.example`, `docs/CONTRACT.md` | `docker-compose.yml`, `db/`, `data/`, `docs/integration_design.md`, `docs/flow_diagram.md`, `README.md` |
-| **Codex** | `docker-compose.yml`, `db/postgres/`, `db/mongo/`, `data/faq_and_prices.md`, `data/finetuning_samples.jsonl`, `docs/integration_design.md`, `docs/flow_diagram.md`, `README.md` | `src/`, `tests/`, `pyproject.toml`, `requirements.txt`, `.gitignore`, `.env.example`, `docs/CONTRACT.md` |
-
-If either agent needs a contract change, update this file explicitly via user coordination before diverging.
+| **Application & Tests** | `src/`, `tests/`, `pyproject.toml`, `requirements.txt`, `.gitignore`, `.env.example` | LangGraph workflow, Calling/Detail/Decision agents, hybrid RAG, Postgres/Mongo adapters, CLI, Pytest suite |
+| **Infra, Data & Docs** | `docker-compose.yml`, `db/postgres/`, `db/mongo/`, `data/`, `docs/` | Docker Compose, SQL DDL/seed/queries, Mongo indexes/queries, FAQ markdown, 10 JSONL samples, Integration Design, flow diagram |
 
 ---
 
@@ -120,7 +118,7 @@ Active (slot-occupying) `schedule_status` values: `confirmed`, `rescheduled`, `w
 `confirm` | `reschedule` | `cancel` | `assign_waitlist` | `human_handoff` | `no_answer_followup` | `dnd_close`
 
 ### `human_queue_tag` (nullable)
-`safety_hazard` | `ambiguous_time` | `unknown_pricing` | `slot_full` | `max_retries` | `no_answer` | `contradiction_check` | `rag_unavailable` | `dnd_review`
+`safety_hazard` | `ambiguous_time` | `unknown_pricing` | `slot_full` | `max_retries` | `no_answer` | `contradiction_check` | `rag_unavailable` | `llm_failure` | `dnd_review`
 
 ---
 

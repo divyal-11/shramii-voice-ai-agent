@@ -339,6 +339,156 @@ class PostgresRepository:
                     f"PostgreSQL blocked duplicate technician slot assignment: {exc}"
                 ) from exc
 
+    def apply_workflow_outcome_atomic(
+        self,
+        *,
+        run_id: str,
+        visit_date: str,
+        visit_id: str,
+        customer_id: str,
+        call_records: list[dict[str, Any]],
+        dnd_flag: bool,
+        dnd_reason: str,
+        decision: dict[str, Any] | None,
+        extracted: dict[str, Any] | None,
+        waitlist_promotion: dict[str, Any] | None,
+        schedule_to_visit_status: dict[str, str],
+    ) -> None:
+        """Persist all related PostgreSQL workflow updates inside ONE atomic transaction."""
+        with self._connect() as conn:
+            try:
+                with conn.cursor() as cur:
+                    for rec in call_records:
+                        cur.execute(
+                            """
+                            INSERT INTO call_responses (
+                                run_id, visit_id, customer_id, attempt_number,
+                                dtmf_key, outcome, prompt_sent, customer_reply,
+                                agent_reply, mongo_session_id
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                rec["run_id"],
+                                rec.get("visit_id"),
+                                rec["customer_id"],
+                                rec.get("attempt_number", 1),
+                                rec.get("dtmf_key"),
+                                rec["outcome"],
+                                rec["prompt_sent"],
+                                rec.get("customer_reply"),
+                                rec["agent_reply"],
+                                rec.get("mongo_session_id"),
+                            ),
+                        )
+
+                    if dnd_flag:
+                        cur.execute(
+                            """
+                            UPDATE customers
+                            SET do_not_call = TRUE,
+                                do_not_call_reason = %s,
+                                do_not_call_at = NOW(),
+                                updated_at = NOW()
+                            WHERE customer_id = %s
+                            """,
+                            (dnd_reason, customer_id),
+                        )
+
+                    if decision:
+                        if decision.get("visit_id"):
+                            cur.execute(
+                                """
+                                UPDATE final_schedule
+                                SET is_current = FALSE, updated_at = NOW()
+                                WHERE visit_id = %s AND is_current = TRUE
+                                """,
+                                (decision["visit_id"],),
+                            )
+                        cur.execute(
+                            """
+                            INSERT INTO final_schedule (
+                                run_id, is_current, visit_date, technician_id, slot_code,
+                                visit_id, waitlist_id, customer_id, schedule_status,
+                                source_type, urgency, reason, human_queue_tag
+                            )
+                            VALUES (%s, TRUE, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                run_id,
+                                visit_date,
+                                decision.get("technician_id"),
+                                decision.get("slot_code"),
+                                decision.get("visit_id"),
+                                None,
+                                decision["customer_id"],
+                                decision["schedule_status"],
+                                "existing_visit",
+                                decision.get("urgency", "normal"),
+                                decision["reason"],
+                                decision.get("human_queue_tag"),
+                            ),
+                        )
+                        visit_status = schedule_to_visit_status.get(
+                            decision["schedule_status"], "human_handoff"
+                        )
+                        cur.execute(
+                            """
+                            UPDATE visits
+                            SET visit_status = %s,
+                                priority = COALESCE(%s, priority),
+                                reported_issue = COALESCE(%s, reported_issue),
+                                address_landmark = COALESCE(%s, address_landmark),
+                                updated_at = NOW()
+                            WHERE visit_id = %s
+                            """,
+                            (
+                                visit_status,
+                                decision.get("urgency"),
+                                (extracted or {}).get("appliance_problem"),
+                                (extracted or {}).get("address_landmark"),
+                                visit_id,
+                            ),
+                        )
+
+                    if waitlist_promotion:
+                        # Savepoint so a concurrent waitlist collision never rolls back the main visit update.
+                        with conn.transaction():
+                            cur.execute(
+                                """
+                                INSERT INTO final_schedule (
+                                    run_id, is_current, visit_date, technician_id, slot_code,
+                                    visit_id, waitlist_id, customer_id, schedule_status,
+                                    source_type, urgency, reason, human_queue_tag
+                                )
+                                VALUES (%s, TRUE, %s, %s, %s, NULL, %s, %s, 'waitlist_assigned', 'waitlist', %s, %s, NULL)
+                                """,
+                                (
+                                    run_id,
+                                    visit_date,
+                                    waitlist_promotion.get("technician_id"),
+                                    waitlist_promotion.get("slot_code"),
+                                    waitlist_promotion.get("waitlist_id"),
+                                    waitlist_promotion["customer_id"],
+                                    waitlist_promotion.get("urgency", "normal"),
+                                    waitlist_promotion["reason"],
+                                ),
+                            )
+                            cur.execute(
+                                """
+                                UPDATE waiting_list
+                                SET waitlist_status = 'assigned', updated_at = NOW()
+                                WHERE waitlist_id = %s
+                                """,
+                                (waitlist_promotion["waitlist_id"],),
+                            )
+                conn.commit()
+            except errors.UniqueViolation as exc:
+                conn.rollback()
+                raise SlotAlreadyBookedError(
+                    f"PostgreSQL blocked duplicate technician slot assignment: {exc}"
+                ) from exc
+
     def query_tomorrow_schedule_by_technician(
         self, visit_date: date
     ) -> list[dict[str, Any]]:

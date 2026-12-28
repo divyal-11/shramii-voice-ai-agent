@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS final_schedule (
                     CHECK (human_queue_tag IS NULL OR human_queue_tag IN (
                         'safety_hazard', 'ambiguous_time', 'unknown_pricing',
                         'slot_full', 'max_retries', 'no_answer',
-                        'contradiction_check', 'rag_unavailable', 'dnd_review'
+                        'contradiction_check', 'rag_unavailable', 'llm_failure', 'dnd_review'
                     )),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from shramii.agents.detail_agent import is_dnd_request
+from shramii.agents.detail_agent import has_safety_hazard, is_dnd_request
 from shramii.schemas import CallOutcome
 
 CALLING_PROMPT = "Press 1 to confirm tomorrow's visit, 2 to cancel, 3 to reschedule."
@@ -97,9 +97,45 @@ def run_calling_agent(
     raw_inputs: list[str | None] = list(state.get("dtmf_inputs") or [])
     free_text = state.get("free_text_reply")
 
-    # If the caller uttered DND directly with no DTMF input, handle immediately.
+    # If the caller uttered DND directly with no DTMF input, handle immediately —
+    # UNLESS a safety hazard was ALSO mentioned (Bug 3: never suppress an urgent hazard!).
     if not raw_inputs and _detect_inline_dnd(free_text):
         add_turn("agent", CALLING_PROMPT)
+        if has_safety_hazard(free_text):
+            reply = (
+                "Understood — we are marking your number as Do-Not-Call, and we also detected an urgent safety hazard. "
+                "Routing immediately to our detail and safety triage."
+            )
+            add_turn("agent", reply)
+            call_records.append(
+                {
+                    "run_id": run_id,
+                    "visit_id": visit_id,
+                    "customer_id": customer_id,
+                    "attempt_number": 1,
+                    "dtmf_key": None,
+                    "outcome": CallOutcome.DND_OPTED_OUT.value,
+                    "prompt_sent": CALLING_PROMPT,
+                    "customer_reply": free_text,
+                    "agent_reply": reply,
+                    "mongo_session_id": session_id,
+                }
+            )
+            add_log(
+                "dnd_with_safety_hazard",
+                "Customer requested DND and reported a safety hazard; preserving urgent triage.",
+                requires_human=True,
+                tag="safety_hazard",
+            )
+            return {
+                "attempt_number": 1,
+                "call_outcome": CallOutcome.DND_OPTED_OUT.value,
+                "calling_reply": reply,
+                "retry_exhausted": False,
+                "transcript": transcript,
+                "call_records": call_records,
+                "decision_logs": decision_logs,
+            }
         add_turn("customer", str(free_text))
         reply = "Understood. We have added you to our Do-Not-Call list and will not call you again."
         add_turn("agent", reply)

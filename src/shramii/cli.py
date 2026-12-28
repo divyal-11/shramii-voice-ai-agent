@@ -357,6 +357,14 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
         console.print(f"[red]Visit {args.visit_id} not found.[/red]")
         return 1
 
+    # Issue 9: honor existing Do-Not-Call BEFORE displaying the calling menu.
+    if visit.get("do_not_call"):
+        console.print(
+            f"[yellow]Suppressed outbound call:[/yellow] {visit.get('customer_name')} "
+            f"({visit['customer_id']}) is on the Do-Not-Call list."
+        )
+        return 0
+
     console.print(f"[bold]Calling {visit.get('customer_name')} ({visit['visit_id']} - {visit['appliance_type']})[/bold]")
     dtmf_inputs: list[str | None] = []
     chosen_dtmf: str | None = None
@@ -395,16 +403,55 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
         rag_retriever=retriever,
         llm=llm,
     )
+    run_id = f"sim-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
     out = graph.invoke(
         _initial_state_from_visit(
             visit,
-            run_id=f"sim-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+            run_id=run_id,
             test_case_id="INTERACTIVE",
             dtmf_inputs=dtmf_inputs,
             free_text_reply=free_text,
         )
     )
-    console.print_json(data={"extracted_details": out.get("extracted_details"), "rag_lookups": out.get("rag_lookups"), "decision": out.get("decision"), "waitlist_promotion": out.get("waitlist_promotion")})
+
+    # Issue 7: bounded clarification loop when details/preferred slot are still missing.
+    field_prompts = {
+        "appliance_problem": "What is the appliance problem?",
+        "address_landmark": "What is your nearest address landmark?",
+        "preferred_slot_code": "Which time slot do you prefer? (MORNING_1 9-11 AM, MORNING_2 11 AM-1 PM, AFTERNOON 2-4 PM, EVENING 4-6 PM)",
+    }
+    for _ in range(2):
+        extracted = out.get("extracted_details") or {}
+        if (
+            chosen_dtmf not in {"1", "3"}
+            or extracted.get("safety_hazard")
+            or extracted.get("do_not_call")
+            or extracted.get("intent_override") == "cancel"
+        ):
+            break
+        missing = [f for f in (extracted.get("missing_fields") or []) if f in field_prompts]
+        if not missing and not extracted.get("needs_clarification"):
+            break
+        prompt_text = field_prompts.get(missing[0], field_prompts["preferred_slot_code"])
+        extra = input(f"Agent: {prompt_text}\nYou: ").strip()
+        if not extra:
+            break
+        free_text = f"{free_text}. {extra}" if free_text else extra
+        out = graph.invoke(
+            _initial_state_from_visit(
+                visit,
+                run_id=run_id,
+                test_case_id="INTERACTIVE",
+                dtmf_inputs=dtmf_inputs,
+                free_text_reply=free_text,
+            )
+        )
+
+    console.print("\n[bold cyan]Conversation Summary[/bold cyan]")
+    for turn in out.get("transcript") or []:
+        role = turn.get("role", "system").capitalize()
+        console.print(f"  {role}: {turn.get('message')}")
+    console.print_json(data={"decision": out.get("decision"), "waitlist_promotion": out.get("waitlist_promotion")})
     return 0
 
 

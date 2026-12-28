@@ -14,7 +14,7 @@ JSONL_PATH = Path("data/finetuning_samples.jsonl")
 FAQ_PATH = Path("data/faq_and_prices.md")
 
 
-@pytest.mark.skipif(not JSONL_PATH.exists(), reason="Codex artifact not created yet")
+@pytest.mark.skipif(not JSONL_PATH.exists(), reason="data/finetuning_samples.jsonl not found")
 def test_finetuning_jsonl_matches_contract():
     lines = [ln for ln in JSONL_PATH.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert len(lines) == 10, f"Expected exactly 10 JSONL lines, found {len(lines)}"
@@ -33,7 +33,7 @@ def test_finetuning_jsonl_matches_contract():
     assert "hi" in langs
 
 
-@pytest.mark.skipif(not FAQ_PATH.exists(), reason="Codex artifact not created yet")
+@pytest.mark.skipif(not FAQ_PATH.exists(), reason="data/faq_and_prices.md not found")
 def test_faq_markdown_has_h2_sections():
     chunks = split_faq_markdown(FAQ_PATH.read_text(encoding="utf-8"))
     assert len(chunks) >= 5

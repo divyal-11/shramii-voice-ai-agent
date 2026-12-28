@@ -9,7 +9,7 @@ from langgraph.graph import END, START, StateGraph
 
 from shramii.agents.calling_agent import run_calling_agent
 from shramii.agents.decision_agent import run_decision_agent
-from shramii.agents.detail_agent import run_detail_agent
+from shramii.agents.detail_agent import has_safety_hazard, run_detail_agent
 from shramii.db.memory import SlotAlreadyBookedError
 from shramii.rag.faq_rag import FAQRetriever, is_price_question
 from shramii.schemas import (
@@ -81,10 +81,43 @@ def build_workflow(
                 "escalated": True,
             }
         else:
-            result = rag_retriever.answer_question(
-                question, language=language, llm=llm
-            )
-            result_dict = result.model_dump(mode="json")
+            try:
+                result = rag_retriever.answer_question(
+                    question, language=language, llm=llm
+                )
+                result_dict = result.model_dump(mode="json")
+            except Exception as exc:
+                if strict_llm:
+                    raise
+                result_dict = {
+                    "query": question,
+                    "matched": False,
+                    "score": 0.0,
+                    "sources": [],
+                    "answer": (
+                        "I couldn't check our FAQ right now due to a temporary system issue. "
+                        "I am passing your question to a human specialist."
+                    ),
+                    "escalated": True,
+                }
+                decision_logs.append(
+                    {
+                        "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
+                        "session_id": session_id,
+                        "run_id": state.get("run_id", "run-local"),
+                        "visit_id": state["visit_id"],
+                        "waitlist_id": None,
+                        "customer_id": state["customer_id"],
+                        "agent_name": "rag_agent",
+                        "event_type": "rag_llm_error",
+                        "requires_human": True,
+                        "human_queue_tag": HumanQueueTag.RAG_UNAVAILABLE.value,
+                        "urgency": "normal",
+                        "reason": f"RAG grounding failed ({type(exc).__name__}: {exc}); escalated safely.",
+                        "payload": {"query": question},
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
 
         lookups.append(result_dict)
         if not result_dict["escalated"]:
@@ -199,118 +232,168 @@ def build_workflow(
         human_queue_tag = state.get("human_queue_tag")
 
         if schedule_store is not None:
-            # 1. Persist every single call attempt (including wrong key & no answer)
-            for rec in call_records:
-                schedule_store.record_call_response(rec)
+            is_dnd_flag = (
+                state.get("call_outcome") == CallOutcome.DND_OPTED_OUT.value
+                or bool((extracted or {}).get("do_not_call"))
+                or bool(updated_decision and updated_decision["schedule_status"] == "dnd_opted_out")
+            )
+            dnd_reason = (
+                "Customer requested Do-Not-Call (also escalated urgent safety hazard)."
+                if is_dnd_flag and updated_decision and updated_decision["schedule_status"] == "human_handoff"
+                else (updated_decision["reason"] if updated_decision else "Customer opted out (DND).")
+            )
 
-            # 2. Persist DND opt-out flag on customer record (TC-08)
-            if updated_decision and updated_decision["schedule_status"] == "dnd_opted_out":
-                schedule_store.mark_customer_dnd(
-                    state["customer_id"], updated_decision["reason"]
-                )
-
-            # 3. Persist authoritative final_schedule row (catching race-condition double booking)
-            if updated_decision:
+            # Atomic transaction when supported (Issue 10: all Postgres writes commit or rollback together).
+            if hasattr(schedule_store, "apply_workflow_outcome_atomic"):
                 try:
-                    schedule_store.insert_final_schedule_entry(
-                        {
-                            "run_id": run_id,
-                            "visit_date": visit_date_str,
-                            "technician_id": updated_decision.get("technician_id"),
-                            "slot_code": updated_decision.get("slot_code"),
-                            "visit_id": updated_decision.get("visit_id"),
-                            "waitlist_id": None,
-                            "customer_id": updated_decision["customer_id"],
-                            "schedule_status": updated_decision["schedule_status"],
-                            "source_type": "existing_visit",
-                            "urgency": updated_decision.get("urgency", "normal"),
-                            "reason": updated_decision["reason"],
-                            "human_queue_tag": updated_decision.get("human_queue_tag"),
-                        }
+                    schedule_store.apply_workflow_outcome_atomic(
+                        run_id=run_id,
+                        visit_date=visit_date_str,
+                        visit_id=state["visit_id"],
+                        customer_id=state["customer_id"],
+                        call_records=call_records,
+                        dnd_flag=is_dnd_flag,
+                        dnd_reason=dnd_reason,
+                        decision=updated_decision,
+                        extracted=extracted,
+                        waitlist_promotion=waitlist_promotion,
+                        schedule_to_visit_status=_SCHEDULE_TO_VISIT_STATUS,
                     )
                 except SlotAlreadyBookedError as exc:
-                    # DB uniqueness constraint caught a concurrent double-booking attempt!
-                    # Never promote waitlist into the customer's original slot when their move failed.
                     waitlist_promotion = None
-                    updated_decision["action"] = "human_handoff"
-                    updated_decision["schedule_status"] = "human_handoff"
-                    updated_decision["technician_id"] = None
-                    updated_decision["slot_code"] = None
-                    updated_decision["requires_human"] = True
-                    updated_decision["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
-                    updated_decision["reason"] = str(exc)
+                    if updated_decision is not None:
+                        updated_decision["action"] = "human_handoff"
+                        updated_decision["schedule_status"] = "human_handoff"
+                        updated_decision["technician_id"] = None
+                        updated_decision["slot_code"] = None
+                        updated_decision["requires_human"] = True
+                        updated_decision["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
+                        updated_decision["reason"] = str(exc)
                     requires_human = True
                     human_queue_tag = HumanQueueTag.SLOT_FULL.value
                     status = "escalated"
-                    schedule_store.insert_final_schedule_entry(
-                        {
-                            "run_id": run_id,
-                            "visit_date": visit_date_str,
-                            "technician_id": None,
-                            "slot_code": None,
-                            "visit_id": state["visit_id"],
-                            "waitlist_id": None,
-                            "customer_id": state["customer_id"],
-                            "schedule_status": "human_handoff",
-                            "source_type": "existing_visit",
-                            "urgency": updated_decision.get("urgency", "normal"),
-                            "reason": str(exc),
-                            "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
-                        }
+                    schedule_store.apply_workflow_outcome_atomic(
+                        run_id=run_id,
+                        visit_date=visit_date_str,
+                        visit_id=state["visit_id"],
+                        customer_id=state["customer_id"],
+                        call_records=call_records,
+                        dnd_flag=is_dnd_flag,
+                        dnd_reason=dnd_reason,
+                        decision=updated_decision,
+                        extracted=extracted,
+                        waitlist_promotion=None,
+                        schedule_to_visit_status=_SCHEDULE_TO_VISIT_STATUS,
+                    )
+            else:
+                # 1. Persist every single call attempt (including wrong key & no answer)
+                for rec in call_records:
+                    schedule_store.record_call_response(rec)
+
+                # 2. Persist DND opt-out flag on customer record (TC-08 + combined DND/safety!)
+                if is_dnd_flag:
+                    schedule_store.mark_customer_dnd(state["customer_id"], dnd_reason)
+
+                # 3. Persist authoritative final_schedule row (catching race-condition double booking)
+                if updated_decision:
+                    try:
+                        schedule_store.insert_final_schedule_entry(
+                            {
+                                "run_id": run_id,
+                                "visit_date": visit_date_str,
+                                "technician_id": updated_decision.get("technician_id"),
+                                "slot_code": updated_decision.get("slot_code"),
+                                "visit_id": updated_decision.get("visit_id"),
+                                "waitlist_id": None,
+                                "customer_id": updated_decision["customer_id"],
+                                "schedule_status": updated_decision["schedule_status"],
+                                "source_type": "existing_visit",
+                                "urgency": updated_decision.get("urgency", "normal"),
+                                "reason": updated_decision["reason"],
+                                "human_queue_tag": updated_decision.get("human_queue_tag"),
+                            }
+                        )
+                    except SlotAlreadyBookedError as exc:
+                        waitlist_promotion = None
+                        updated_decision["action"] = "human_handoff"
+                        updated_decision["schedule_status"] = "human_handoff"
+                        updated_decision["technician_id"] = None
+                        updated_decision["slot_code"] = None
+                        updated_decision["requires_human"] = True
+                        updated_decision["human_queue_tag"] = HumanQueueTag.SLOT_FULL.value
+                        updated_decision["reason"] = str(exc)
+                        requires_human = True
+                        human_queue_tag = HumanQueueTag.SLOT_FULL.value
+                        status = "escalated"
+                        schedule_store.insert_final_schedule_entry(
+                            {
+                                "run_id": run_id,
+                                "visit_date": visit_date_str,
+                                "technician_id": None,
+                                "slot_code": None,
+                                "visit_id": state["visit_id"],
+                                "waitlist_id": None,
+                                "customer_id": state["customer_id"],
+                                "schedule_status": "human_handoff",
+                                "source_type": "existing_visit",
+                                "urgency": updated_decision.get("urgency", "normal"),
+                                "reason": str(exc),
+                                "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
+                            }
+                        )
+
+                    visit_status = _SCHEDULE_TO_VISIT_STATUS.get(
+                        updated_decision["schedule_status"], "human_handoff"
+                    )
+                    schedule_store.update_visit_status(
+                        state["visit_id"],
+                        visit_status,
+                        priority=updated_decision.get("urgency"),
+                        reported_issue=(extracted or {}).get("appliance_problem"),
+                        address_landmark=(extracted or {}).get("address_landmark"),
                     )
 
-                visit_status = _SCHEDULE_TO_VISIT_STATUS.get(
-                    updated_decision["schedule_status"], "human_handoff"
-                )
-                schedule_store.update_visit_status(
-                    state["visit_id"],
-                    visit_status,
-                    priority=updated_decision.get("urgency"),
-                    reported_issue=(extracted or {}).get("appliance_problem"),
-                    address_landmark=(extracted or {}).get("address_landmark"),
-                )
-
-            # 4. Persist waitlist promotion if a freed slot was backfilled
-            if waitlist_promotion:
-                try:
-                    schedule_store.insert_final_schedule_entry(
-                        {
-                            "run_id": run_id,
-                            "visit_date": visit_date_str,
-                            "technician_id": waitlist_promotion.get("technician_id"),
-                            "slot_code": waitlist_promotion.get("slot_code"),
-                            "visit_id": None,
-                            "waitlist_id": waitlist_promotion.get("waitlist_id"),
-                            "customer_id": waitlist_promotion["customer_id"],
-                            "schedule_status": "waitlist_assigned",
-                            "source_type": "waitlist",
-                            "urgency": waitlist_promotion.get("urgency", "normal"),
-                            "reason": waitlist_promotion["reason"],
-                            "human_queue_tag": None,
-                        }
-                    )
-                    schedule_store.update_waitlist_status(
-                        waitlist_promotion["waitlist_id"], WaitlistStatus.ASSIGNED.value
-                    )
-                except SlotAlreadyBookedError as exc:
-                    decision_logs.append(
-                        {
-                            "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
-                            "session_id": session_id,
-                            "run_id": run_id,
-                            "visit_id": None,
-                            "waitlist_id": waitlist_promotion.get("waitlist_id"),
-                            "customer_id": waitlist_promotion["customer_id"],
-                            "agent_name": "supervisor",
-                            "event_type": "waitlist_conflict_blocked",
-                            "requires_human": True,
-                            "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
-                            "urgency": "normal",
-                            "reason": str(exc),
-                            "payload": waitlist_promotion,
-                            "created_at": datetime.now(timezone.utc).isoformat(),
-                        }
-                    )
+                # 4. Persist waitlist promotion if a freed slot was backfilled
+                if waitlist_promotion:
+                    try:
+                        schedule_store.insert_final_schedule_entry(
+                            {
+                                "run_id": run_id,
+                                "visit_date": visit_date_str,
+                                "technician_id": waitlist_promotion.get("technician_id"),
+                                "slot_code": waitlist_promotion.get("slot_code"),
+                                "visit_id": None,
+                                "waitlist_id": waitlist_promotion.get("waitlist_id"),
+                                "customer_id": waitlist_promotion["customer_id"],
+                                "schedule_status": "waitlist_assigned",
+                                "source_type": "waitlist",
+                                "urgency": waitlist_promotion.get("urgency", "normal"),
+                                "reason": waitlist_promotion["reason"],
+                                "human_queue_tag": None,
+                            }
+                        )
+                        schedule_store.update_waitlist_status(
+                            waitlist_promotion["waitlist_id"], WaitlistStatus.ASSIGNED.value
+                        )
+                    except SlotAlreadyBookedError as exc:
+                        decision_logs.append(
+                            {
+                                "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
+                                "session_id": session_id,
+                                "run_id": run_id,
+                                "visit_id": None,
+                                "waitlist_id": waitlist_promotion.get("waitlist_id"),
+                                "customer_id": waitlist_promotion["customer_id"],
+                                "agent_name": "supervisor",
+                                "event_type": "waitlist_conflict_blocked",
+                                "requires_human": True,
+                                "human_queue_tag": HumanQueueTag.SLOT_FULL.value,
+                                "urgency": "normal",
+                                "reason": str(exc),
+                                "payload": waitlist_promotion,
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
 
         if log_store is not None:
             lang = LanguageCode(
@@ -365,6 +448,11 @@ def build_workflow(
             CallOutcome.CONFIRMED.value,
             CallOutcome.RESCHEDULE_REQUESTED.value,
         }:
+            return "detail_agent"
+        # Bug 3: if DND came with a safety hazard in free text, still run detail_agent!
+        if outcome == CallOutcome.DND_OPTED_OUT.value and has_safety_hazard(
+            state.get("free_text_reply")
+        ):
             return "detail_agent"
         return "decision_agent"
 

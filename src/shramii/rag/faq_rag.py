@@ -87,6 +87,43 @@ _UNSUPPORTED_APPLIANCE_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# Stopwords/question scaffolding ignored during offline lexical grounding check.
+_GROUNDING_STOPWORDS = frozenset(
+    {
+        "a", "an", "the", "is", "are", "was", "were", "am", "be", "been", "being",
+        "do", "does", "did", "can", "could", "will", "would", "shall", "should", "may", "might",
+        "i", "me", "my", "you", "your", "we", "our", "they", "them", "their", "it", "its", "this", "that",
+        "to", "of", "in", "on", "at", "for", "with", "by", "from", "about", "into", "if", "or", "and",
+        "what", "when", "where", "which", "who", "whom", "how", "why", "give", "tell", "know", "please",
+        "have", "has", "had", "get", "make", "pay", "need", "want", "any", "some", "much", "many",
+        "kya", "hai", "hain", "ka", "ki", "ke", "mein", "se", "ko", "bhi", "ho", "hoga",
+        "क्या", "है", "हैं", "का", "की", "के", "में", "से", "को", "कितने", "कितना", "दिन",
+    }
+)
+
+
+def _offline_content_grounding_ratio(query: str, chunk_text: str) -> tuple[float, list[str]]:
+    """Verify distinctive query terms actually appear in retrieved FAQ chunk (offline mode)."""
+    raw_terms = [t.lower() for t in _TOKEN_RE.findall(query)]
+    content_terms = [t for t in raw_terms if t not in _GROUNDING_STOPWORDS and len(t) >= 2]
+    if not content_terms:
+        return 0.0, []
+    chunk_tokens = set(_tokenize(chunk_text))
+    missing: list[str] = []
+    matched = 0
+    for term in content_terms:
+        candidates = [term, *_BILINGUAL_SYNONYMS.get(term, [])]
+        # Allow light plural/stem matching (e.g., "policy"/"policies", "charge"/"charges")
+        found = any(
+            c in chunk_tokens or any(ct.startswith(c[:5]) for ct in chunk_tokens if len(c) >= 5)
+            for c in candidates
+        )
+        if found:
+            matched += 1
+        else:
+            missing.append(term)
+    return matched / len(content_terms), missing
+
 _INSPECTION_ONLY_PATTERNS = re.compile(
     r"(inspection|visit|visiting|checkup|check-up|diagnosis|service)\s*(fee|charge|cost|price)",
     re.IGNORECASE,
@@ -349,17 +386,31 @@ class FAQRetriever:
         top_chunks = [chunk for chunk, score in hits if score >= max(0.2, best_score * 0.65)]
         context = "\n\n".join(f"## {c.section}\n{c.content}" for c in top_chunks)
 
-        # Offline guard: if customer asks about an appliance/item not listed in the FAQ, abstain.
-        unsupported = _UNSUPPORTED_APPLIANCE_PATTERNS.search(query)
-        if unsupported and unsupported.group(0).lower() not in context.lower() and llm is None:
-            return RAGLookupResult(
-                query=query,
-                matched=False,
-                score=round(min(1.0, max(0.0, best_score)), 3),
-                sources=sources,
-                answer=_format_not_found_message(language),
-                escalated=True,
+        # Offline guard: verify distinctive query terms are grounded in the top FAQ chunk.
+        best_chunk = top_chunks[0]
+        if llm is None:
+            unsupported = _UNSUPPORTED_APPLIANCE_PATTERNS.search(query)
+            if unsupported and unsupported.group(0).lower() not in context.lower():
+                return RAGLookupResult(
+                    query=query,
+                    matched=False,
+                    score=round(min(1.0, max(0.0, best_score)), 3),
+                    sources=sources,
+                    answer=_format_not_found_message(language),
+                    escalated=True,
+                )
+            grounding_ratio, missing_terms = _offline_content_grounding_ratio(
+                query, best_chunk.full_text
             )
+            if grounding_ratio < 0.70:
+                return RAGLookupResult(
+                    query=query,
+                    matched=False,
+                    score=round(min(1.0, max(0.0, best_score)), 3),
+                    sources=sources,
+                    answer=_format_not_found_message(language),
+                    escalated=True,
+                )
 
         if llm is not None:
             structured_llm = llm.with_structured_output(GroundedFAQAnswer)
@@ -386,7 +437,6 @@ class FAQRetriever:
             )
 
         # Deterministic offline answer using top matching FAQ section.
-        best_chunk = top_chunks[0]
         summary_lines = [
             ln.strip(" -*") for ln in best_chunk.content.splitlines() if ln.strip()
         ]

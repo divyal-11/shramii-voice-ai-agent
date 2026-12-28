@@ -172,10 +172,37 @@ def run_decision_agent(
     waitlist_promotion: AgentDecision | None = None
     final_customer_message: str | None = None
 
-    # 1. Do-Not-Call / Opt-Out (TC-08) — highest compliance priority
-    if call_outcome == CallOutcome.DND_OPTED_OUT.value or (
+    # 1. Urgent safety hazard (TC-06) — ALWAYS wins, even when combined with DND (Bug 3)!
+    is_dnd = call_outcome == CallOutcome.DND_OPTED_OUT.value or bool(
         extracted and (extracted.do_not_call or extracted.intent_override == IntentOverride.DND)
-    ):
+    )
+    if extracted and extracted.safety_hazard:
+        kw = ", ".join(extracted.safety_keywords_detected) or "safety hazard"
+        dnd_note = (
+            " Also recorded Do-Not-Call opt-out and suppressed automated calls."
+            if is_dnd
+            else ""
+        )
+        decision = AgentDecision(
+            visit_id=visit_id,
+            customer_id=customer_id,
+            action=DecisionAction.HUMAN_HANDOFF,
+            schedule_status=ScheduleStatus.HUMAN_HANDOFF,
+            technician_id=None,
+            slot_code=None,
+            urgency=UrgencyLevel.URGENT,
+            requires_human=True,
+            human_queue_tag=HumanQueueTag.SAFETY_HAZARD,
+            reason=f"Escalated immediately to human support due to urgent safety hazard ({kw}); routine visit halted.{dnd_note}",
+        )
+        final_customer_message = (
+            "SAFETY ALERT: Please switch off and unplug the appliance immediately if safe to do so, keep away from it, "
+            "and do not use it. I am escalating this urgently to a human safety specialist right now."
+            + (" We have also marked your number as Do-Not-Call for automated outreach." if is_dnd else "")
+        )
+
+    # 2. Do-Not-Call / Opt-Out without safety hazard (TC-08)
+    elif is_dnd:
         decision = AgentDecision(
             visit_id=visit_id,
             customer_id=customer_id,
@@ -192,9 +219,8 @@ def run_decision_agent(
             "Understood. We have marked your number as Do-Not-Call and will not contact you again."
         )
 
-    # 2. Urgent safety hazard (TC-06) — never schedule routinely
-    elif extracted and extracted.safety_hazard:
-        kw = ", ".join(extracted.safety_keywords_detected) or "safety hazard"
+    # 2b. Graceful LLM extraction failure recovery (Bug 2)
+    elif state.get("error"):
         decision = AgentDecision(
             visit_id=visit_id,
             customer_id=customer_id,
@@ -202,14 +228,14 @@ def run_decision_agent(
             schedule_status=ScheduleStatus.HUMAN_HANDOFF,
             technician_id=None,
             slot_code=None,
-            urgency=UrgencyLevel.URGENT,
+            urgency=UrgencyLevel.NORMAL,
             requires_human=True,
-            human_queue_tag=HumanQueueTag.SAFETY_HAZARD,
-            reason=f"Escalated immediately to human support due to urgent safety hazard ({kw}); routine visit halted.",
+            human_queue_tag=HumanQueueTag.LLM_FAILURE,
+            reason=f"AI extraction failed ({str(state.get('error'))[:120]}); saved call response & transcript and escalated to human.",
         )
         final_customer_message = (
-            "SAFETY ALERT: Please switch off and unplug the appliance immediately if safe to do so, keep away from it, "
-            "and do not use it. I am escalating this urgently to a human safety specialist right now."
+            "We received your response, but our automated system hit a temporary issue. "
+            "A human coordinator will review your message and confirm your visit shortly."
         )
 
     # 3. Calling menu retries exhausted (TC-01 wrong key / TC-02 no answer)
@@ -333,39 +359,12 @@ def run_decision_agent(
 
     # 7. Confirm or Reschedule with capacity & collision check (TC-05 + happy paths)
     else:
-        requested_slot = (
-            extracted.preferred_slot_code
-            if extracted and extracted.preferred_slot_code
-            else original_slot
-        )
-        is_reschedule = (
+        is_reschedule_intent = (
             call_outcome == CallOutcome.RESCHEDULE_REQUESTED.value
-            or requested_slot != original_slot
             or (extracted is not None and extracted.intent_override == IntentOverride.RESCHEDULE)
         )
-        chosen_tech = _find_available_technician(
-            slot_code=requested_slot,
-            appliance_type=appliance,
-            technicians=technicians,
-            occupied_pairs=occupied_pairs,
-            tech_load=tech_load,
-            preferred_technician_id=original_tech if requested_slot == original_slot else None,
-        )
-
-        if chosen_tech is None:
-            # TC-05: Requested slot is completely full across all technicians
-            alternatives = _compute_alternative_slots(
-                exclude_slot=requested_slot,
-                appliance_type=appliance,
-                technicians=technicians,
-                occupied_pairs=occupied_pairs,
-                tech_load=tech_load,
-            )
-            alt_text = (
-                ", ".join(f"{s.value} ({SLOT_LABELS[s]})" for s in alternatives)
-                if alternatives
-                else "none available tomorrow"
-            )
+        # Bug 1 fix: never silently convert a reschedule request with no new slot into a confirmation!
+        if is_reschedule_intent and (not extracted or extracted.preferred_slot_code is None):
             decision = AgentDecision(
                 visit_id=visit_id,
                 customer_id=customer_id,
@@ -375,67 +374,117 @@ def run_decision_agent(
                 slot_code=None,
                 urgency=extracted.urgency_level if extracted else UrgencyLevel.NORMAL,
                 requires_human=True,
-                human_queue_tag=HumanQueueTag.SLOT_FULL,
-                reason=(
-                    f"Requested slot {requested_slot.value} is full across all technicians; "
-                    f"offered alternatives ({alt_text}) and routed to human without double-booking."
-                ),
-                alternative_slots=alternatives,
+                human_queue_tag=HumanQueueTag.AMBIGUOUS_TIME,
+                reason="Customer requested reschedule without specifying a new time slot; asked for preferred slot and routed to human.",
             )
             final_customer_message = (
-                f"Sorry, {requested_slot.value} ({SLOT_LABELS[requested_slot]}) is fully booked. "
-                f"Open alternatives tomorrow: {alt_text}. A human coordinator will confirm your preferred option."
+                "Which time slot would you prefer for your rescheduled visit? "
+                "Options: MORNING_1 (9-11 AM), MORNING_2 (11 AM-1 PM), AFTERNOON (2-4 PM), or EVENING (4-6 PM). "
+                "A human coordinator will follow up to lock it in."
             )
-        elif is_reschedule and requested_slot != original_slot:
-            decision = AgentDecision(
-                visit_id=visit_id,
-                customer_id=customer_id,
-                action=DecisionAction.RESCHEDULE,
-                schedule_status=ScheduleStatus.RESCHEDULED,
-                technician_id=chosen_tech,
+            chosen_tech = None
+            requested_slot = original_slot
+            is_reschedule = True
+        else:
+            requested_slot = (
+                extracted.preferred_slot_code
+                if extracted and extracted.preferred_slot_code
+                else original_slot
+            )
+            is_reschedule = is_reschedule_intent or requested_slot != original_slot
+            chosen_tech = _find_available_technician(
                 slot_code=requested_slot,
-                urgency=extracted.urgency_level if extracted else UrgencyLevel.NORMAL,
-                requires_human=False,
-                human_queue_tag=None,
-                reason=(
-                    f"Rescheduled {appliance} visit from {original_slot.value} to "
-                    f"{requested_slot.value} with {chosen_tech}; original slot freed for waitlist."
-                ),
-            )
-            occupied_pairs.add((chosen_tech, requested_slot.value))
-            tech_load[chosen_tech] = tech_load.get(chosen_tech, 0) + 1
-            waitlist_promotion = _promote_from_waitlist(
-                freed_slot=original_slot,
-                freed_technician_id=original_tech,
+                appliance_type=appliance,
                 technicians=technicians,
-                waiting_list=waiting_list,
                 occupied_pairs=occupied_pairs,
                 tech_load=tech_load,
+                preferred_technician_id=original_tech if requested_slot == original_slot else None,
             )
-            final_customer_message = (
-                f"Your visit has been rescheduled to {requested_slot.value} ({SLOT_LABELS[requested_slot]}) "
-                f"with technician {chosen_tech}."
-            )
-        else:
-            decision = AgentDecision(
-                visit_id=visit_id,
-                customer_id=customer_id,
-                action=DecisionAction.CONFIRM,
-                schedule_status=ScheduleStatus.CONFIRMED,
-                technician_id=chosen_tech,
-                slot_code=requested_slot,
-                urgency=extracted.urgency_level if extracted else UrgencyLevel.NORMAL,
-                requires_human=False,
-                human_queue_tag=None,
-                reason=(
-                    f"Confirmed {appliance} visit in {requested_slot.value} "
-                    f"({SLOT_LABELS[requested_slot]}) with {chosen_tech}."
-                ),
-            )
-            final_customer_message = (
-                f"Your visit is confirmed for {requested_slot.value} ({SLOT_LABELS[requested_slot]}) "
-                f"with technician {chosen_tech}."
-            )
+
+            if chosen_tech is None:
+                # TC-05: Requested slot is completely full across all technicians
+                alternatives = _compute_alternative_slots(
+                    exclude_slot=requested_slot,
+                    appliance_type=appliance,
+                    technicians=technicians,
+                    occupied_pairs=occupied_pairs,
+                    tech_load=tech_load,
+                )
+                alt_text = (
+                    ", ".join(f"{s.value} ({SLOT_LABELS[s]})" for s in alternatives)
+                    if alternatives
+                    else "none available tomorrow"
+                )
+                decision = AgentDecision(
+                    visit_id=visit_id,
+                    customer_id=customer_id,
+                    action=DecisionAction.HUMAN_HANDOFF,
+                    schedule_status=ScheduleStatus.HUMAN_HANDOFF,
+                    technician_id=None,
+                    slot_code=None,
+                    urgency=extracted.urgency_level if extracted else UrgencyLevel.NORMAL,
+                    requires_human=True,
+                    human_queue_tag=HumanQueueTag.SLOT_FULL,
+                    reason=(
+                        f"Requested slot {requested_slot.value} is full across all technicians; "
+                        f"offered alternatives ({alt_text}) and routed to human without double-booking."
+                    ),
+                    alternative_slots=alternatives,
+                )
+                final_customer_message = (
+                    f"Sorry, {requested_slot.value} ({SLOT_LABELS[requested_slot]}) is fully booked. "
+                    f"Open alternatives tomorrow: {alt_text}. A human coordinator will confirm your preferred option."
+                )
+            elif is_reschedule and requested_slot != original_slot:
+                decision = AgentDecision(
+                    visit_id=visit_id,
+                    customer_id=customer_id,
+                    action=DecisionAction.RESCHEDULE,
+                    schedule_status=ScheduleStatus.RESCHEDULED,
+                    technician_id=chosen_tech,
+                    slot_code=requested_slot,
+                    urgency=extracted.urgency_level if extracted else UrgencyLevel.NORMAL,
+                    requires_human=False,
+                    human_queue_tag=None,
+                    reason=(
+                        f"Rescheduled {appliance} visit from {original_slot.value} to "
+                        f"{requested_slot.value} with {chosen_tech}; original slot freed for waitlist."
+                    ),
+                )
+                occupied_pairs.add((chosen_tech, requested_slot.value))
+                tech_load[chosen_tech] = tech_load.get(chosen_tech, 0) + 1
+                waitlist_promotion = _promote_from_waitlist(
+                    freed_slot=original_slot,
+                    freed_technician_id=original_tech,
+                    technicians=technicians,
+                    waiting_list=waiting_list,
+                    occupied_pairs=occupied_pairs,
+                    tech_load=tech_load,
+                )
+                final_customer_message = (
+                    f"Your visit has been rescheduled to {requested_slot.value} ({SLOT_LABELS[requested_slot]}) "
+                    f"with technician {chosen_tech}."
+                )
+            else:
+                decision = AgentDecision(
+                    visit_id=visit_id,
+                    customer_id=customer_id,
+                    action=DecisionAction.CONFIRM,
+                    schedule_status=ScheduleStatus.CONFIRMED,
+                    technician_id=chosen_tech,
+                    slot_code=requested_slot,
+                    urgency=extracted.urgency_level if extracted else UrgencyLevel.NORMAL,
+                    requires_human=False,
+                    human_queue_tag=None,
+                    reason=(
+                        f"Confirmed {appliance} visit in {requested_slot.value} "
+                        f"({SLOT_LABELS[requested_slot]}) with {chosen_tech}."
+                    ),
+                )
+                final_customer_message = (
+                    f"Your visit is confirmed for {requested_slot.value} ({SLOT_LABELS[requested_slot]}) "
+                    f"with technician {chosen_tech}."
+                )
 
     if final_customer_message:
         transcript.append(

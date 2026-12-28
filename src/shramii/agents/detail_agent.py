@@ -87,11 +87,23 @@ _NEGATION_PREFIX = re.compile(
     re.IGNORECASE,
 )
 
+_RESCHEDULE_EXPLICIT_PATTERNS = re.compile(
+    r"("
+    r"\breschedule\b|\bmove\s+(?:it|the\s+visit|my\s+visit|appointment)\b"
+    r"|\bshift\s+(?:it|the\s+visit|my\s+visit|appointment)\b"
+    r"|\bchange\s+(?:the\s+)?(?:time|slot|date|appointment|visit)\b"
+    r"|\banother\s+(?:day|time|slot)\b"
+    r"|reschedule\s+kar|slot\s+badal|time\s+badal|baad\s+mein\s+aao"
+    r"|समय\s+बदल|बाद\s+में\s+आना"
+    r")",
+    re.IGNORECASE,
+)
+
 _CONTRADICTION_CANCEL_PATTERNS = re.compile(
     r"("
     r"actually,?\s*i\s*(?:will|won'?t|'ll)?\s*(?:not|n't)\s+be\s+(?:home|at\s+home|available)"
     r"|i\s+(?:will\s+not|won'?t|am\s+not)\s+(?:be\s+)?(?:home|at\s+home|available)"
-    r"|cancel\s+(?:it|the\s+visit|my\s+visit|tomorrow)"
+    r"|cancel\s+(?:it|this|the|my)?\s*(?:visit|appointment|booking|slot|tomorrow)?"
     r"|not\s+at\s+home"
     r"|ghar\s+pe\s+nahi|ghar\s+par\s+nahi|nahi\s+rahunga|nahi\s+rahungi|cancel\s+kar"
     r"|घर\s+पर\s+नहीं|रद्द\s+कर"
@@ -166,6 +178,13 @@ def is_dnd_request(text: str | None) -> bool:
     return bool(_DND_PATTERNS.search(text))
 
 
+def has_safety_hazard(text: str | None) -> bool:
+    """Public helper for checking unnegated safety hazards across agents."""
+    if not text:
+        return False
+    return bool(_detect_safety_keywords(text))
+
+
 def _detect_safety_keywords(text: str) -> list[str]:
     hits: list[str] = []
     for label, pattern in _SAFETY_KEYWORDS:
@@ -191,7 +210,8 @@ def _heuristic_extract(
     language = detect_language(text)
     safety_hits = _detect_safety_keywords(text)
     is_dnd = is_dnd_request(text)
-    is_cancel = _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, text)
+    is_explicit_reschedule = _has_unnegated_match(_RESCHEDULE_EXPLICIT_PATTERNS, text)
+    is_cancel = (not is_explicit_reschedule) and _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, text)
     is_ambiguous = bool(_AMBIGUOUS_TIME_PATTERNS.search(text))
     exact_slot = None if is_ambiguous else _detect_exact_slot(text)
 
@@ -204,6 +224,8 @@ def _heuristic_extract(
     intent = IntentOverride.NONE
     if is_dnd:
         intent = IntentOverride.DND
+    elif is_explicit_reschedule:
+        intent = IntentOverride.RESCHEDULE
     elif is_cancel:
         intent = IntentOverride.CANCEL
     elif exact_slot or is_ambiguous:
@@ -283,13 +305,13 @@ def apply_policy_guardrails(
         data["do_not_call"] = True
         data["intent_override"] = IntentOverride.DND
 
-    # Contradiction override (TC-03): pressed 1, then said not home / cancel (negation-safe)
-    if (
-        not data["do_not_call"]
-        and call_outcome == "confirmed"
-        and _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, raw_text)
-    ):
-        data["intent_override"] = IntentOverride.CANCEL
+    # Intent priority (Bug 4): explicit reschedule beats unavailability-as-cancel;
+    # explicit cancel overrides BOTH confirm (1) and reschedule (3).
+    if not data["do_not_call"]:
+        if _has_unnegated_match(_RESCHEDULE_EXPLICIT_PATTERNS, raw_text):
+            data["intent_override"] = IntentOverride.RESCHEDULE
+        elif _has_unnegated_match(_CONTRADICTION_CANCEL_PATTERNS, raw_text):
+            data["intent_override"] = IntentOverride.CANCEL
 
     # Ambiguous time guard (TC-04): NEVER silently guess a slot
     has_uncertainty = bool(
@@ -331,6 +353,7 @@ def run_detail_agent(
     *,
     llm: Any | None = None,
     strict_llm: bool = False,
+    max_llm_retries: int = 1,
 ) -> dict[str, Any]:
     """Extract structured JSON details from Hindi/English/Hinglish free text."""
     visit_id = state["visit_id"]
@@ -358,6 +381,7 @@ def run_detail_agent(
             }
         )
 
+    llm_error: str | None = None
     if not raw_text:
         is_reschedule_without_slot = call_outcome == "reschedule_requested"
         extracted = ExtractedVisitDetails(
@@ -387,28 +411,62 @@ def run_detail_agent(
             ),
         )
     elif llm is not None:
-        structured_llm = llm.with_structured_output(ExtractedVisitDetails)
-        chain = DETAIL_PROMPT | structured_llm
-        raw_extracted = chain.invoke(
-            {
-                "call_outcome": call_outcome,
-                "appliance_type": known_appliance or "Unknown",
-                "original_slot_code": original_slot or "Unknown",
-                "address_landmark": known_landmark or "Not provided",
-                "customer_message": raw_text,
-            }
-        )
-        if isinstance(raw_extracted, ExtractedVisitDetails):
-            extracted = raw_extracted
+        raw_extracted: Any = None
+        last_exc: Exception | None = None
+        attempts = 1 if strict_llm else max(1, max_llm_retries + 1)
+        for _ in range(attempts):
+            try:
+                structured_llm = llm.with_structured_output(ExtractedVisitDetails)
+                chain = DETAIL_PROMPT | structured_llm
+                raw_extracted = chain.invoke(
+                    {
+                        "call_outcome": call_outcome,
+                        "appliance_type": known_appliance or "Unknown",
+                        "original_slot_code": original_slot or "Unknown",
+                        "address_landmark": known_landmark or "Not provided",
+                        "customer_message": raw_text,
+                    }
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if strict_llm:
+                    raise
+        if last_exc is not None:
+            # Graceful LLM outage recovery (Bug 2): preserve transcript, apply deterministic
+            # safety/DND guardrails, and escalate to human instead of crashing before persistence.
+            llm_error = f"{type(last_exc).__name__}: {last_exc}"
+            fallback = _heuristic_extract(
+                raw_text,
+                fallback_appliance=known_appliance,
+                fallback_landmark=known_landmark,
+            )
+            extracted = apply_policy_guardrails(
+                fallback.model_copy(
+                    update={
+                        "needs_clarification": True,
+                        "confidence": 0.0,
+                        "notes": f"LLM extraction failed after {attempts} attempt(s): {llm_error}",
+                    }
+                ),
+                raw_text,
+                call_outcome=call_outcome,
+                known_appliance=known_appliance,
+                known_landmark=known_landmark,
+            )
         else:
-            extracted = ExtractedVisitDetails.model_validate(raw_extracted)
-        extracted = apply_policy_guardrails(
-            extracted,
-            raw_text,
-            call_outcome=call_outcome,
-            known_appliance=known_appliance,
-            known_landmark=known_landmark,
-        )
+            if isinstance(raw_extracted, ExtractedVisitDetails):
+                extracted = raw_extracted
+            else:
+                extracted = ExtractedVisitDetails.model_validate(raw_extracted)
+            extracted = apply_policy_guardrails(
+                extracted,
+                raw_text,
+                call_outcome=call_outcome,
+                known_appliance=known_appliance,
+                known_landmark=known_landmark,
+            )
     elif strict_llm:
         raise RuntimeError("strict_llm=True requires a configured ChatGroq LLM instance.")
     else:
@@ -430,6 +488,10 @@ def run_detail_agent(
     if extracted.safety_hazard:
         event = "safety_hazard_detected"
         tag = "safety_hazard"
+        requires_human = True
+    elif llm_error:
+        event = "llm_extraction_failed"
+        tag = "llm_failure"
         requires_human = True
     elif extracted.do_not_call:
         event = "dnd_detected"
@@ -453,7 +515,11 @@ def run_detail_agent(
             "requires_human": requires_human,
             "human_queue_tag": tag,
             "urgency": extracted.urgency_level.value,
-            "reason": f"Extracted structured visit details in '{extracted.language_detected.value}' (confidence={extracted.confidence:.2f}).",
+            "reason": (
+                f"LLM extraction failed ({llm_error}); preserved transcript and routed to human."
+                if llm_error
+                else f"Extracted structured visit details in '{extracted.language_detected.value}' (confidence={extracted.confidence:.2f})."
+            ),
             "payload": extracted.model_dump(mode="json"),
             "created_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -464,4 +530,5 @@ def run_detail_agent(
         "urgency": extracted.urgency_level.value,
         "transcript": transcript,
         "decision_logs": decision_logs,
+        "error": llm_error,
     }

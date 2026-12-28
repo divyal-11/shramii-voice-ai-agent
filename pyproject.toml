@@ -19,12 +19,14 @@ dependencies = [
     "psycopg[binary]>=3.2.0",
     "pymongo>=4.10.0",
     "rank-bm25>=0.2.2",
-    "sentence-transformers>=3.3.0",
     "numpy>=1.26.0",
     "rich>=13.9.0",
 ]
 
 [project.optional-dependencies]
+dense = [
+    "sentence-transformers>=3.3.0",
+]
 dev = [
     "pytest>=8.3.0",
 ]

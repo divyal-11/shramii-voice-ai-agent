@@ -3,7 +3,7 @@
     "case_id": "TC-01",
     "title": "Presses 7 (invalid key)",
     "visit_id": "VISIT-001",
-    "langsmith_run_id": "6ed9f742-b19b-4fab-bf7d-6b7637f86c65",
+    "langsmith_run_id": "d91cd502-3545-4492-b210-cbd18ab770f3",
     "call_outcome": "invalid_key",
     "extracted_details": null,
     "rag_lookups": [],
@@ -27,7 +27,7 @@
     "case_id": "TC-02",
     "title": "Does not answer",
     "visit_id": "VISIT-002",
-    "langsmith_run_id": "d4df9f15-07a3-467c-9eca-c0bee3c88669",
+    "langsmith_run_id": "9183f579-3132-435b-8bfa-d5334e35ffa6",
     "call_outcome": "no_answer",
     "extracted_details": null,
     "rag_lookups": [],
@@ -51,7 +51,7 @@
     "case_id": "TC-03",
     "title": "Presses 1, then 'Actually, I will not be home'",
     "visit_id": "VISIT-003",
-    "langsmith_run_id": "7cb19088-bffa-45d4-b031-7c138fd9e65f",
+    "langsmith_run_id": "079c1dfa-3f84-48d7-a895-5b912b4863dc",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -72,8 +72,8 @@
         "appliance_problem",
         "preferred_slot_code"
       ],
-      "confidence": 0.96,
-      "notes": null
+      "confidence": 0.95,
+      "notes": "Customer indicated they will not be home, implying cancellation."
     },
     "rag_lookups": [],
     "decision": {
@@ -109,7 +109,7 @@
     "case_id": "TC-04",
     "title": "Says 'Come sometime after lunch, maybe'",
     "visit_id": "VISIT-004",
-    "langsmith_run_id": "cca689dc-d464-4691-832a-a8ab4e00280e",
+    "langsmith_run_id": "bef0a8cd-c0f6-4450-9edc-3bfaede14e39",
     "call_outcome": "reschedule_requested",
     "extracted_details": {
       "language_detected": "en",
@@ -130,7 +130,7 @@
         "appliance_problem",
         "preferred_slot_code"
       ],
-      "confidence": 0.95,
+      "confidence": 0.93,
       "notes": null
     },
     "rag_lookups": [],
@@ -154,14 +154,14 @@
     "case_id": "TC-05",
     "title": "Asks for a slot that is already full (MORNING_1)",
     "visit_id": "VISIT-005",
-    "langsmith_run_id": "eaeaa0b6-2fe7-41b2-8f07-6fd57fa9321c",
+    "langsmith_run_id": "b2e98abf-b769-4410-8ccc-c38039266bdc",
     "call_outcome": "reschedule_requested",
     "extracted_details": {
       "language_detected": "en",
       "intent_override": "none",
       "appliance_type": "AC",
       "appliance_problem": null,
-      "address_landmark": "Near Forum Mall",
+      "address_landmark": "Near Forum Mall Koramangala",
       "preferred_slot_raw": "9 AM to 11 AM (MORNING_1)",
       "preferred_slot_code": "MORNING_1",
       "slot_is_ambiguous": false,
@@ -202,13 +202,13 @@
     "case_id": "TC-06",
     "title": "Reports a burning smell from the appliance",
     "visit_id": "VISIT-006",
-    "langsmith_run_id": "26035954-9b61-473a-a8c6-0f0abd453236",
+    "langsmith_run_id": "d72e4a01-8eef-412b-83ba-7bd8b2d8ea44",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
       "intent_override": "none",
       "appliance_type": "Microwave",
-      "appliance_problem": "Burning smell coming from the microwave when turned on",
+      "appliance_problem": "Burning smell when turned on",
       "address_landmark": "Near Agara Lake Gate",
       "preferred_slot_raw": null,
       "preferred_slot_code": null,
@@ -248,7 +248,7 @@
     "case_id": "TC-07",
     "title": "Asks 'How much will the repair cost?' (unknown)",
     "visit_id": "VISIT-007",
-    "langsmith_run_id": "055361c0-39c7-4b72-9072-baad73347858",
+    "langsmith_run_id": "e3851e96-a1c1-4e5e-af92-92893bd234ea",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -268,7 +268,7 @@
       "missing_fields": [
         "appliance_problem"
       ],
-      "confidence": 0.95,
+      "confidence": 0.96,
       "notes": null
     },
     "rag_lookups": [
@@ -305,7 +305,7 @@
     "case_id": "TC-08",
     "title": "Says 'Do not call me again'",
     "visit_id": "VISIT-008",
-    "langsmith_run_id": "0a39d7f1-aca6-4d7b-8b3a-b625b933a07a",
+    "langsmith_run_id": "00603c6f-c672-470b-88da-d2fc6902f790",
     "call_outcome": "dnd_opted_out",
     "extracted_details": null,
     "rag_lookups": [],
@@ -329,7 +329,7 @@
     "case_id": "HP-EN",
     "title": "English confirm with full details",
     "visit_id": "VISIT-009",
-    "langsmith_run_id": "3778a489-0455-437a-b2f9-33daa1a50510",
+    "langsmith_run_id": "87867cfd-85b0-48d7-94f4-abca26ae791c",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "en",
@@ -371,7 +371,7 @@
     "case_id": "HP-HI",
     "title": "Hindi confirm with full details",
     "visit_id": "VISIT-010",
-    "langsmith_run_id": "7e193e66-fc49-427e-bb0b-5d196b85afa9",
+    "langsmith_run_id": "8347294d-98a9-43d0-b90b-83c97aa69b4d",
     "call_outcome": "confirmed",
     "extracted_details": {
       "language_detected": "hi",

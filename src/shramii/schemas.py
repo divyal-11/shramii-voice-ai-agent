@@ -108,6 +108,7 @@ class HumanQueueTag(str, Enum):
     NO_ANSWER = "no_answer"
     CONTRADICTION_CHECK = "contradiction_check"
     RAG_UNAVAILABLE = "rag_unavailable"
+    LLM_FAILURE = "llm_failure"
     DND_REVIEW = "dnd_review"
 
 
