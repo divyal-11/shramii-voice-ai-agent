@@ -10,7 +10,7 @@ The prototype runs in a terminal with mock data. Key presses and typed replies s
 
 | Evidence | What to inspect |
 |---|---|
-| [Three-minute demo script](docs/demo_guide.md) | Recording pending. The guide includes narration, screen cues and review notes. |
+| [Three-minute demo video](https://drive.google.com/drive/folders/1hYa4HTzzDdOtPrtncj1gmjtEJA1M1pfk?usp=sharing) · [Script](docs/demo_guide.md) | Live walkthrough of all 8 cases, Postgres, MongoDB, LangSmith, PDF, and tests |
 | [Agent flow](docs/flow_diagram.md) · [One-page integration design](docs/integration_design.pdf) | Internal routing and proposed booking platform integration |
 | [Successful LangSmith trace](https://aws.smith.langchain.com/public/1233a4f6-eda9-46ca-b1b8-362a170d7aac/r) | Follow a Hindi confirmation through extraction and scheduling |
 | [Failed LangSmith trace](https://aws.smith.langchain.com/public/6331023a-d892-43b2-a3f8-3ac37b00ce9d/r) | Inspect the error from an intentionally invalid Groq model ID |
