@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: shramii-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-shramii}
+      POSTGRES_USER: ${POSTGRES_USER:-shramii}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shramii_dev_pass}
+    ports:
+      - "${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - shramii_pgdata:/var/lib/postgresql/data
+      - ./db/postgres/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./db/postgres/seed.sql:/docker-entrypoint-initdb.d/02_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-shramii} -d ${POSTGRES_DB:-shramii}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Optional MongoDB for environments without a local MongoDB service on port 27017.
+  # Start with: docker compose --profile with-mongo up -d
+  # Then set MONGO_URI=mongodb://localhost:27018 in .env.
+  mongo:
+    image: mongo:8.0
+    container_name: shramii-mongo
+    restart: unless-stopped
+    profiles: ["with-mongo"]
+    ports:
+      - "27018:27017"
+    volumes:
+      - shramii_mongodata:/data/db
+
+volumes:
+  shramii_pgdata:
+  shramii_mongodata:

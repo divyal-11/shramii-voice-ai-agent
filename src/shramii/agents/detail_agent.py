@@ -1,0 +1,429 @@
+"""Task 2: Bilingual (Hindi / English / Hinglish) Detail Extraction Agent with safety/policy guardrails."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Any
+
+from langchain_core.prompts import ChatPromptTemplate
+
+from shramii.schemas import (
+    ExtractedVisitDetails,
+    IntentOverride,
+    LanguageCode,
+    SlotCode,
+    UrgencyLevel,
+)
+
+DETAIL_SYSTEM_PROMPT = """You are the Detail Extraction Agent for Shramii Home Appliance Repair.
+Extract structured details from a customer's reply (English, Hindi in Devanagari, or Hinglish) into the ExtractedVisitDetails JSON schema.
+
+Canonical time slot codes:
+- MORNING_1: 09:00-11:00 (9 AM to 11 AM)
+- MORNING_2: 11:00-13:00 (11 AM to 1 PM)
+- AFTERNOON: 14:00-16:00 (2 PM to 4 PM)
+- EVENING: 16:00-18:00 (4 PM to 6 PM)
+
+Strict rules:
+1. If the time preference is vague or uncertain (e.g. "sometime after lunch, maybe", "shayad shaam ko", "दोपहर के बाद कभी"), set slot_is_ambiguous=true, preferred_slot_code=null, and needs_clarification=true. NEVER guess a slot code.
+2. If the customer reports burning smell, smoke, sparks, shock, short circuit, fire, flame, melted wire, or gas leak (in Hindi, Hinglish, or English), set safety_hazard=true, urgency_level="urgent", and list matched terms in safety_keywords_detected.
+3. If the customer asks not to be called again (DND/opt-out), set do_not_call=true and intent_override="dnd".
+4. If the initial DTMF choice was 1 (confirm) but the customer now says they will not be home or want to cancel, set intent_override="cancel".
+5. If the customer asks a question (e.g. "How much will the repair cost?"), copy it verbatim into customer_question.
+6. Set missing_fields to any of ["appliance_type", "appliance_problem", "address_landmark", "preferred_slot_code"] that remain unknown after reading both the message and known visit context.
+7. Detect language_detected accurately: "hi" for Devanagari Hindi, "hinglish" for Romanized Hindi mixed with English, or "en" for English.
+"""
+
+DETAIL_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", DETAIL_SYSTEM_PROMPT),
+        (
+            "human",
+            "Known visit context:\n"
+            "- Call outcome: {call_outcome}\n"
+            "- Appliance on booking: {appliance_type}\n"
+            "- Original slot: {original_slot_code}\n"
+            "- Known landmark: {address_landmark}\n\n"
+            "Customer message:\n{customer_message}",
+        ),
+    ]
+)
+
+# --- Deterministic safety, DND, ambiguity, contradiction, and language guardrails ---
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+_HINGLISH_MARKERS = re.compile(
+    r"\b(mera|meri|mere|nahi|nhi|kal|subah|dopahar|dopaher|shaam|sham|ghar|baje|ke|ka|ki|hai|hain|hoon|raha|rahi|karo|mat|dobara|kitna|kitne|kharcha|paise|paisa|jal|jalne|dhua|chingari|shayad|kabhi|aao|aana|bhej|bhejo|paas|mandir|chowk|gali|wala|wali)\b",
+    re.IGNORECASE,
+)
+
+_SAFETY_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("burning smell", r"burning\s+smell|smell\s+of\s+burning|burn(?:ing)?\s+odou?r"),
+    ("smoke", r"\bsmoke\b|\bsmoking\b|\bdhua\b|धुआं|धुआँ"),
+    ("spark", r"\bspark(?:s|ing)?\b|\bchingari\b|चिंगारी"),
+    ("short circuit", r"short\s*-?\s*circuit|शॉर्ट\s*सर्किट"),
+    ("electric shock", r"electric\s+shock|\bshock\b|current\s+lag|करंट"),
+    ("fire", r"\bfire\b|\bflames?\b|aag\s+lag|आग"),
+    ("gas leak", r"gas\s+leak|गैस\s+लीक"),
+    ("melted wire", r"melt(?:ed|ing)\s+wire|wire\s+burn"),
+    ("jalne ki smell", r"jalne\s+ki\s+(smell|badboo|gandh)|jal\s+raha|जलने\s+की\s+गंध|जल\s+रहा"),
+)
+
+_DND_PATTERNS = re.compile(
+    r"("
+    r"do\s+not\s+call|don'?t\s+call|stop\s+calling|never\s+call|remove\s+my\s+number|unsubscribe|opt\s*out"
+    r"|call\s+mat\s+kar(?:o|na|iye)?|dobara\s+call\s+mat|phone\s+mat\s+kar(?:o|na)?"
+    r"|कॉल\s+मत\s+कर|दोबारा\s+कॉल\s+न|मुझे\s+कॉल\s+मत\s+कीजिए|फ़ोन\s+मत\s+कर"
+    r")",
+    re.IGNORECASE,
+)
+
+_CONTRADICTION_CANCEL_PATTERNS = re.compile(
+    r"("
+    r"actually,?\s*i\s*(will|won'?t|'ll)?\s*(not|n't)\s+be\s+(home|at\s+home|available)"
+    r"|i\s+(will\s+not|won'?t|am\s+not)\s+(be\s+)?(home|at\s+home|available)"
+    r"|cancel\s+(it|the\s+visit|my\s+visit|tomorrow)"
+    r"|not\s+at\s+home"
+    r"|ghar\s+pe\s+nahi|ghar\s+par\s+nahi|nahi\s+rahunga|nahi\s+rahungi|cancel\s+kar"
+    r"|घर\s+पर\s+नहीं|रद्द\s+कर"
+    r")",
+    re.IGNORECASE,
+)
+
+_AMBIGUOUS_TIME_PATTERNS = re.compile(
+    r"("
+    r"\bmaybe\b|\bsometime\b|\bperhaps\b|\bprobably\b|\banytime\b"
+    r"|after\s+lunch\b|post\s+lunch\b|around\s+afternoon\b|later\s+tomorrow\b"
+    r"|\bshayad\b|kabhi\s+bhi|dekh\s+lenge|dopahar\s+ke\s+baad\s+kabhi"
+    r"|शायद|दोपहर\s+के\s+बाद\s+कभी|कभी\s+भी"
+    r")",
+    re.IGNORECASE,
+)
+
+_SLOT_EXACT_PATTERNS: tuple[tuple[SlotCode, str], ...] = (
+    (
+        SlotCode.MORNING_1,
+        r"\bmorning_1\b|\b9\s*(?:am|:00)?\s*(?:-|to|se)\s*11\s*(?:am|:00)?\b|\b9\s*am\b|\b10\s*am\b|\b9\s*baje\b|\b10\s*baje\b|सुबह\s*(?:9|10)\s*बजे",
+    ),
+    (
+        SlotCode.MORNING_2,
+        r"\bmorning_2\b|\b11\s*(?:am|:00)?\s*(?:-|to|se)\s*(?:1|13)\s*(?:pm|:00)?\b|\b11\s*am\b|\b12\s*pm\b|\b11\s*baje\b|\b12\s*baje\b|सुबह\s*11\s*बजे",
+    ),
+    (
+        SlotCode.AFTERNOON,
+        r"\bafternoon\b|\b(?:2|14)\s*(?:pm|:00)?\s*(?:-|to|se)\s*(?:4|16)\s*(?:pm|:00)?\b|\b2\s*pm\b|\b3\s*pm\b|\b2\s*baje\b|\b3\s*baje\b|दोपहर\s*(?:2|3)\s*बजे",
+    ),
+    (
+        SlotCode.EVENING,
+        r"\bevening\b|\b(?:4|16)\s*(?:pm|:00)?\s*(?:-|to|se)\s*(?:6|18)\s*(?:pm|:00)?\b|\b4\s*pm\b|\b5\s*pm\b|\b4\s*baje\b|\b5\s*baje\b|\bshaam\b|शाम\s*(?:4|5)\s*बजे",
+    ),
+)
+
+_QUESTION_PATTERNS = re.compile(
+    r"(\?|how\s+much|what\s+is\s+the\s+(cost|price|charge|fee|warranty)|repair\s+cost|kitna|kitne|kharcha|कितना|कितने)",
+    re.IGNORECASE,
+)
+
+_APPLIANCE_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("AC", r"\bac\b|air\s*conditioner|एसी"),
+    ("Refrigerator", r"\bfridge\b|refrigerator|फ्रिज"),
+    ("Washing Machine", r"washing\s*machine|washer|वॉशिंग\s*मशीन"),
+    ("Microwave", r"microwave|oven|माइक्रोवेव"),
+    ("RO Purifier", r"\bro\b|water\s*purifier|आरओ"),
+    ("Geyser", r"geyser|water\s*heater|गीज़र|गीजर"),
+)
+
+
+def detect_language(text: str) -> LanguageCode:
+    if _DEVANAGARI_RE.search(text):
+        return LanguageCode.HI
+    if _HINGLISH_MARKERS.search(text):
+        return LanguageCode.HINGLISH
+    return LanguageCode.EN
+
+
+def _detect_safety_keywords(text: str) -> list[str]:
+    hits: list[str] = []
+    for label, pattern in _SAFETY_KEYWORDS:
+        if re.search(pattern, text, re.IGNORECASE):
+            hits.append(label)
+    return hits
+
+
+def _detect_exact_slot(text: str) -> SlotCode | None:
+    for code, pattern in _SLOT_EXACT_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return code
+    return None
+
+
+def _heuristic_extract(
+    text: str,
+    *,
+    fallback_appliance: str | None,
+    fallback_landmark: str | None,
+) -> ExtractedVisitDetails:
+    """Offline fallback extraction used in unit tests when no LLM is passed."""
+    language = detect_language(text)
+    safety_hits = _detect_safety_keywords(text)
+    is_dnd = bool(_DND_PATTERNS.search(text))
+    is_cancel = bool(_CONTRADICTION_CANCEL_PATTERNS.search(text))
+    is_ambiguous = bool(_AMBIGUOUS_TIME_PATTERNS.search(text))
+    exact_slot = None if is_ambiguous else _detect_exact_slot(text)
+
+    appliance = fallback_appliance
+    for label, pattern in _APPLIANCE_PATTERNS:
+        if re.search(pattern, text, re.IGNORECASE):
+            appliance = label
+            break
+
+    intent = IntentOverride.NONE
+    if is_dnd:
+        intent = IntentOverride.DND
+    elif is_cancel:
+        intent = IntentOverride.CANCEL
+    elif exact_slot or is_ambiguous:
+        intent = IntentOverride.RESCHEDULE
+
+    question = text.strip() if _QUESTION_PATTERNS.search(text) else None
+
+    landmark = fallback_landmark
+    lm_match = re.search(r"\b(?:near|opposite|opp\.?|behind|paas)\s+([A-Za-z0-9\s,'-]{3,45})", text, re.IGNORECASE)
+    if lm_match:
+        landmark = lm_match.group(0).strip(" .,")
+
+    missing: list[str] = []
+    if not appliance:
+        missing.append("appliance_type")
+    if not text.strip():
+        missing.append("appliance_problem")
+    if not landmark:
+        missing.append("address_landmark")
+    if exact_slot is None:
+        missing.append("preferred_slot_code")
+
+    return ExtractedVisitDetails(
+        language_detected=language,
+        intent_override=intent,
+        appliance_type=appliance,
+        appliance_problem=text.strip() or None,
+        address_landmark=landmark,
+        preferred_slot_raw=text.strip() if (is_ambiguous or exact_slot) else None,
+        preferred_slot_code=exact_slot,
+        slot_is_ambiguous=is_ambiguous,
+        urgency_level=UrgencyLevel.URGENT if safety_hits else UrgencyLevel.NORMAL,
+        safety_hazard=bool(safety_hits),
+        safety_keywords_detected=safety_hits,
+        customer_question=question,
+        do_not_call=is_dnd,
+        needs_clarification=is_ambiguous,
+        missing_fields=missing,  # type: ignore[arg-type]
+        confidence=0.82 if text.strip() else 0.5,
+        notes="Extracted via deterministic heuristic fallback.",
+    )
+
+
+def apply_policy_guardrails(
+    details: ExtractedVisitDetails,
+    raw_text: str,
+    *,
+    call_outcome: str,
+    known_appliance: str | None = None,
+    known_landmark: str | None = None,
+) -> ExtractedVisitDetails:
+    """Enforce deterministic safety, DND, ambiguity, contradiction, and schema invariants."""
+    data = details.model_dump()
+
+    if _DEVANAGARI_RE.search(raw_text):
+        data["language_detected"] = LanguageCode.HI
+    elif data["language_detected"] == LanguageCode.EN and _HINGLISH_MARKERS.search(raw_text):
+        data["language_detected"] = LanguageCode.HINGLISH
+
+    # Fill known context when customer omitted repeated info.
+    if not data.get("appliance_type") and known_appliance:
+        data["appliance_type"] = known_appliance
+    if not data.get("address_landmark") and known_landmark:
+        data["address_landmark"] = known_landmark
+
+    # Safety hazard override (TC-06)
+    safety_hits = sorted(
+        set(data.get("safety_keywords_detected") or []).union(_detect_safety_keywords(raw_text))
+    )
+    if safety_hits or data.get("safety_hazard"):
+        data["safety_hazard"] = True
+        data["safety_keywords_detected"] = safety_hits or ["safety hazard"]
+        data["urgency_level"] = UrgencyLevel.URGENT
+
+    # DND opt-out override (TC-08)
+    if data.get("do_not_call") or _DND_PATTERNS.search(raw_text):
+        data["do_not_call"] = True
+        data["intent_override"] = IntentOverride.DND
+
+    # Contradiction override (TC-03): pressed 1, then said not home / cancel
+    if not data["do_not_call"] and call_outcome == "confirmed" and _CONTRADICTION_CANCEL_PATTERNS.search(raw_text):
+        data["intent_override"] = IntentOverride.CANCEL
+
+    # Ambiguous time guard (TC-04): NEVER silently guess a slot
+    if _AMBIGUOUS_TIME_PATTERNS.search(raw_text) and not _detect_exact_slot(raw_text):
+        data["slot_is_ambiguous"] = True
+        data["preferred_slot_code"] = None
+        data["needs_clarification"] = True
+        if not data.get("preferred_slot_raw"):
+            data["preferred_slot_raw"] = raw_text.strip()
+
+    # Keep consistency invariant if LLM returned slot_is_ambiguous=True + a guessed slot
+    if data.get("slot_is_ambiguous"):
+        data["preferred_slot_code"] = None
+        data["needs_clarification"] = True
+
+    # Ensure explicit questions are never dropped before RAG runs (TC-07)
+    if not data.get("customer_question") and _QUESTION_PATTERNS.search(raw_text):
+        data["customer_question"] = raw_text.strip()
+
+    # Normalize missing_fields strictly
+    missing: list[str] = []
+    if not data.get("appliance_type"):
+        missing.append("appliance_type")
+    if not data.get("appliance_problem"):
+        missing.append("appliance_problem")
+    if not data.get("address_landmark"):
+        missing.append("address_landmark")
+    if not data.get("preferred_slot_code"):
+        missing.append("preferred_slot_code")
+    data["missing_fields"] = missing
+
+    return ExtractedVisitDetails.model_validate(data)
+
+
+def run_detail_agent(
+    state: dict[str, Any],
+    *,
+    llm: Any | None = None,
+    strict_llm: bool = False,
+) -> dict[str, Any]:
+    """Extract structured JSON details from Hindi/English/Hinglish free text."""
+    visit_id = state["visit_id"]
+    customer_id = state["customer_id"]
+    run_id = state.get("run_id", "run-local")
+    session_id = state.get("session_id", f"SES-{visit_id}")
+    call_outcome = state.get("call_outcome", "confirmed")
+    raw_text = (state.get("free_text_reply") or "").strip()
+    known_appliance = state.get("appliance_type")
+    known_landmark = state.get("address_landmark")
+    original_slot = state.get("original_slot_code")
+
+    transcript: list[dict[str, Any]] = list(state.get("transcript", []))
+    decision_logs: list[dict[str, Any]] = list(state.get("decision_logs", []))
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if raw_text:
+        transcript.append(
+            {
+                "turn": len(transcript) + 1,
+                "role": "customer",
+                "message": raw_text,
+                "dtmf_key": None,
+                "timestamp": now_iso,
+            }
+        )
+
+    if not raw_text:
+        extracted = ExtractedVisitDetails(
+            language_detected=LanguageCode(state.get("preferred_language", "en")),
+            intent_override=IntentOverride.NONE,
+            appliance_type=known_appliance,
+            appliance_problem=state.get("reported_issue"),
+            address_landmark=known_landmark,
+            preferred_slot_code=SlotCode(original_slot) if call_outcome == "confirmed" and original_slot else None,
+            missing_fields=[
+                f
+                for f, val in [
+                    ("appliance_type", known_appliance),
+                    ("appliance_problem", state.get("reported_issue")),
+                    ("address_landmark", known_landmark),
+                    ("preferred_slot_code", original_slot if call_outcome == "confirmed" else None),
+                ]
+                if not val
+            ],  # type: ignore[arg-type]
+            confidence=0.95 if call_outcome == "confirmed" else 0.5,
+            notes="No follow-up free text provided; carried over booking context.",
+        )
+    elif llm is not None:
+        structured_llm = llm.with_structured_output(ExtractedVisitDetails)
+        chain = DETAIL_PROMPT | structured_llm
+        raw_extracted = chain.invoke(
+            {
+                "call_outcome": call_outcome,
+                "appliance_type": known_appliance or "Unknown",
+                "original_slot_code": original_slot or "Unknown",
+                "address_landmark": known_landmark or "Not provided",
+                "customer_message": raw_text,
+            }
+        )
+        if isinstance(raw_extracted, ExtractedVisitDetails):
+            extracted = raw_extracted
+        else:
+            extracted = ExtractedVisitDetails.model_validate(raw_extracted)
+        extracted = apply_policy_guardrails(
+            extracted,
+            raw_text,
+            call_outcome=call_outcome,
+            known_appliance=known_appliance,
+            known_landmark=known_landmark,
+        )
+    elif strict_llm:
+        raise RuntimeError("strict_llm=True requires a configured ChatGroq LLM instance.")
+    else:
+        extracted = apply_policy_guardrails(
+            _heuristic_extract(
+                raw_text,
+                fallback_appliance=known_appliance,
+                fallback_landmark=known_landmark,
+            ),
+            raw_text,
+            call_outcome=call_outcome,
+            known_appliance=known_appliance,
+            known_landmark=known_landmark,
+        )
+
+    event = "details_extracted"
+    tag = None
+    requires_human = False
+    if extracted.safety_hazard:
+        event = "safety_hazard_detected"
+        tag = "safety_hazard"
+        requires_human = True
+    elif extracted.do_not_call:
+        event = "dnd_detected"
+    elif extracted.slot_is_ambiguous:
+        event = "ambiguous_slot_detected"
+        tag = "ambiguous_time"
+        requires_human = True
+    elif call_outcome == "confirmed" and extracted.intent_override == IntentOverride.CANCEL:
+        event = "intent_contradiction_detected"
+
+    decision_logs.append(
+        {
+            "log_id": f"LOG-{session_id}-{len(decision_logs) + 1:03d}",
+            "session_id": session_id,
+            "run_id": run_id,
+            "visit_id": visit_id,
+            "waitlist_id": None,
+            "customer_id": customer_id,
+            "agent_name": "detail_agent",
+            "event_type": event,
+            "requires_human": requires_human,
+            "human_queue_tag": tag,
+            "urgency": extracted.urgency_level.value,
+            "reason": f"Extracted structured visit details in '{extracted.language_detected.value}' (confidence={extracted.confidence:.2f}).",
+            "payload": extracted.model_dump(mode="json"),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    )
+
+    return {
+        "extracted_details": extracted.model_dump(mode="json"),
+        "urgency": extracted.urgency_level.value,
+        "transcript": transcript,
+        "decision_logs": decision_logs,
+    }

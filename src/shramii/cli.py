@@ -1,0 +1,422 @@
+"""Command-line interface for running Shramii simulations, 8 test cases, and LangSmith traces."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.table import Table
+
+from shramii.config import get_settings
+from shramii.db.memory import InMemoryLogStore, InMemoryScheduleStore
+from shramii.db.mongo import MongoRepository
+from shramii.db.postgres import PostgresRepository
+from shramii.graph.workflow import build_workflow
+from shramii.llm import configure_langsmith, get_chat_model
+from shramii.rag.faq_rag import FAQRetriever
+from shramii.schemas import SlotCode
+from shramii.test_scenarios import (
+    FALLBACK_MOCK_FAQ,
+    HAPPY_PATH_INPUTS,
+    TEST_CASE_INPUTS,
+    build_mock_seed,
+)
+
+console = Console(width=140)
+
+
+def _load_retriever(settings: Any) -> FAQRetriever:
+    faq_path = Path(settings.RAG_FAQ_PATH)
+    if faq_path.exists():
+        return FAQRetriever.from_file(
+            faq_path,
+            min_similarity=settings.RAG_MIN_SIMILARITY,
+            embedding_model_name=settings.EMBEDDING_MODEL,
+            enable_dense=True,
+        )
+    console.print(
+        f"[yellow]Note:[/yellow] {faq_path} not found yet (Codex artifact); using built-in mock FAQ."
+    )
+    return FAQRetriever.from_markdown(
+        FALLBACK_MOCK_FAQ, min_similarity=settings.RAG_MIN_SIMILARITY
+    )
+
+
+def _initial_state_from_visit(
+    visit: dict[str, Any],
+    *,
+    run_id: str,
+    test_case_id: str | None,
+    dtmf_inputs: list[str | None],
+    free_text_reply: str | None,
+    langsmith_run_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "run_id": run_id,
+        "session_id": f"SES-{run_id}-{visit['visit_id']}",
+        "test_case_id": test_case_id,
+        "visit_id": visit["visit_id"],
+        "customer_id": visit["customer_id"],
+        "customer_name": visit.get("customer_name", visit["customer_id"]),
+        "preferred_language": visit.get("preferred_language", "en"),
+        "visit_date": str(visit["visit_date"]),
+        "original_slot_code": visit["original_slot_code"],
+        "assigned_technician_id": visit.get("assigned_technician_id"),
+        "appliance_type": visit["appliance_type"],
+        "reported_issue": visit.get("reported_issue"),
+        "address_landmark": visit.get("address_landmark"),
+        "do_not_call_existing": bool(visit.get("do_not_call", False)),
+        "dtmf_inputs": dtmf_inputs,
+        "free_text_reply": free_text_reply,
+        "transcript": [],
+        "call_records": [],
+        "decision_logs": [],
+        "rag_lookups": [],
+        "langsmith_run_id": langsmith_run_id,
+    }
+
+
+def _make_stores(live: bool, visit_date: Any) -> tuple[Any, Any]:
+    settings = get_settings()
+    if live:
+        pg = PostgresRepository(settings=settings)
+        mg = MongoRepository(settings=settings)
+        mg.ensure_indexes()
+        return pg, mg
+    seed = build_mock_seed(visit_date)
+    return (
+        InMemoryScheduleStore(
+            technicians=seed["technicians"],
+            visits=seed["visits"],
+            waiting_list=seed["waiting_list"],
+        ),
+        InMemoryLogStore(),
+    )
+
+
+def _cmd_run_cases(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    visit_date = settings.target_schedule_date
+    use_llm = args.use_llm
+    configure_langsmith(settings)
+    llm = get_chat_model(settings) if use_llm else None
+    retriever = _load_retriever(settings)
+    schedule_store, log_store = _make_stores(args.live, visit_date)
+
+    run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+    graph = build_workflow(
+        schedule_store=schedule_store,
+        log_store=log_store,
+        rag_retriever=retriever,
+        llm=llm,
+        max_dtmf_retries=settings.MAX_DTMF_RETRIES,
+        max_no_answer_retries=settings.MAX_NO_ANSWER_RETRIES,
+    )
+
+    scenarios: list[tuple[str, dict[str, Any]]] = list(TEST_CASE_INPUTS.items())
+    if args.include_happy:
+        scenarios.extend(HAPPY_PATH_INPUTS.items())
+
+    # Evaluate TC-05 first while MORNING_1 is still 3/3 full, before TC-01..TC-03 vacate slots.
+    if not args.live:
+        ordered = [s for s in scenarios if s[0] == "TC-05"] + [
+            s for s in scenarios if s[0] != "TC-05"
+        ]
+    else:
+        ordered = [s for s in scenarios if s[0] == "TC-05"] + [
+            s for s in scenarios if s[0] != "TC-05"
+        ]
+
+    results: list[dict[str, Any]] = []
+    table = Table(
+        title=f"Shramii Test Cases ({run_id}) | live_db={args.live} | llm={use_llm}",
+        show_lines=False,
+    )
+    table.add_column("Case", style="cyan", no_wrap=True)
+    table.add_column("Status", style="bold", no_wrap=True)
+    table.add_column("Tech/Slot", no_wrap=True)
+    table.add_column("Tag", style="magenta", no_wrap=True)
+    table.add_column("One-Line Reason")
+
+    # Display in original TC-01..TC-08 order after executing TC-05 while slots are full.
+    display_rows: dict[str, list[tuple[str, str, str, str, str]]] = {}
+
+    for case_id, spec in ordered:
+        visit = schedule_store.fetch_visit_by_id(spec["visit_id"])
+        if not visit:
+            console.print(f"[red]Visit {spec['visit_id']} missing for {case_id}![/red]")
+            return 1
+        ls_run_id = str(uuid.uuid4())
+        state = _initial_state_from_visit(
+            visit,
+            run_id=run_id,
+            test_case_id=case_id,
+            dtmf_inputs=list(spec["dtmf_inputs"]),
+            free_text_reply=spec["free_text_reply"],
+            langsmith_run_id=ls_run_id,
+        )
+        out = graph.invoke(
+            state,
+            config={
+                "run_id": ls_run_id,
+                "run_name": f"shramii_{case_id.lower()}",
+                "tags": ["shramii", case_id, "live" if args.live else "dry_run"],
+                "metadata": {"run_id": run_id, "test_case_id": case_id},
+            },
+        )
+        dec = out.get("decision") or {}
+        promo = out.get("waitlist_promotion")
+        assign = f"{dec.get('technician_id') or '-'}/{dec.get('slot_code') or '-'}"
+        bucket = [
+            (
+                case_id,
+                str(dec.get("schedule_status") or "-"),
+                assign,
+                dec.get("human_queue_tag") or "-",
+                dec.get("reason") or "",
+            )
+        ]
+        if promo:
+            bucket.append(
+                (
+                    f"{case_id}+WL",
+                    "waitlist_assigned",
+                    f"{promo.get('technician_id')}/{promo.get('slot_code')}",
+                    "-",
+                    promo.get("reason") or "",
+                )
+            )
+        display_rows[case_id] = bucket
+        results.append(
+            {
+                "case_id": case_id,
+                "title": spec["title"],
+                "visit_id": spec["visit_id"],
+                "langsmith_run_id": ls_run_id,
+                "call_outcome": out.get("call_outcome"),
+                "extracted_details": out.get("extracted_details"),
+                "rag_lookups": out.get("rag_lookups"),
+                "decision": dec,
+                "waitlist_promotion": promo,
+            }
+        )
+
+    for case_id, _ in scenarios:
+        for row in display_rows.get(case_id, []):
+            table.add_row(*row)
+    results.sort(key=lambda r: [c for c, _ in scenarios].index(r["case_id"]))
+
+    console.print(table)
+    if args.json_out:
+        out_path = Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
+        console.print(f"[green]Saved JSON results to {out_path}[/green]")
+    return 0
+
+
+def _cmd_demo_traces(_args: argparse.Namespace) -> int:
+    """Emit 1 real successful LangGraph trace and 1 real failed trace to LangSmith."""
+    settings = get_settings()
+    tracing_on = configure_langsmith(settings)
+    if not tracing_on:
+        console.print("[red]LANGSMITH_API_KEY / LANGSMITH_TRACING not configured in .env.[/red]")
+        return 1
+
+    visit_date = settings.target_schedule_date
+    seed = build_mock_seed(visit_date)
+    store = InMemoryScheduleStore(
+        technicians=seed["technicians"],
+        visits=seed["visits"],
+        waiting_list=seed["waiting_list"],
+    )
+    logs = InMemoryLogStore()
+    retriever = _load_retriever(settings)
+    llm = get_chat_model(settings)
+    run_id = f"trace-demo-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+
+    # 1. SUCCESSFUL TRACE (Hindi happy path through Groq + LangGraph)
+    ok_graph = build_workflow(
+        schedule_store=store,
+        log_store=logs,
+        rag_retriever=retriever,
+        llm=llm,
+        strict_llm=True,
+    )
+    ok_run_id = str(uuid.uuid4())
+    ok_spec = HAPPY_PATH_INPUTS["HP-HI"]
+    ok_visit = store.fetch_visit_by_id(ok_spec["visit_id"])
+    assert ok_visit is not None
+    ok_state = _initial_state_from_visit(
+        ok_visit,
+        run_id=run_id,
+        test_case_id="TRACE-SUCCESS-HI",
+        dtmf_inputs=list(ok_spec["dtmf_inputs"]),
+        free_text_reply=ok_spec["free_text_reply"],
+        langsmith_run_id=ok_run_id,
+    )
+    ok_out = ok_graph.invoke(
+        ok_state,
+        config={
+            "run_id": ok_run_id,
+            "run_name": "shramii_demo_success_trace",
+            "tags": ["shramii", "demo", "success", "hindi"],
+            "metadata": {"demo_type": "successful_trace", "run_id": run_id},
+        },
+    )
+    console.print(f"[green]SUCCESS TRACE COMPLETED[/green] run_id={ok_run_id}")
+    console.print(f"Decision: {ok_out['decision']['reason']}")
+
+    # 2. FAILED TRACE (Controlled Groq model error so LangSmith captures ERROR status + traceback)
+    bad_llm = get_chat_model(settings, model="nonexistent-groq-model-for-failed-trace", max_retries=0)
+    fail_graph = build_workflow(
+        schedule_store=store,
+        log_store=logs,
+        rag_retriever=retriever,
+        llm=bad_llm,
+        strict_llm=True,
+    )
+    fail_run_id = str(uuid.uuid4())
+    fail_visit = store.fetch_visit_by_id("VISIT-004")
+    assert fail_visit is not None
+    fail_state = _initial_state_from_visit(
+        fail_visit,
+        run_id=run_id,
+        test_case_id="TRACE-FAILED-DEMO",
+        dtmf_inputs=["3"],
+        free_text_reply="Move my visit to evening please.",
+        langsmith_run_id=fail_run_id,
+    )
+    try:
+        fail_graph.invoke(
+            fail_state,
+            config={
+                "run_id": fail_run_id,
+                "run_name": "shramii_demo_failed_trace",
+                "tags": ["shramii", "demo", "failed", "controlled_error"],
+                "metadata": {"demo_type": "failed_trace", "run_id": run_id},
+            },
+        )
+        console.print("[yellow]Warning: expected controlled failure did not raise.[/yellow]")
+    except Exception as exc:
+        console.print(
+            f"[red]FAILED TRACE CAPTURED (expected)[/red] run_id={fail_run_id} | error={type(exc).__name__}: {exc}"
+        )
+
+    # Flush LangSmith background uploads & try generating share links
+    try:
+        from langsmith import Client
+
+        client = Client(api_key=settings.LANGSMITH_API_KEY, api_url=settings.LANGSMITH_ENDPOINT)
+        client.flush()
+        console.print(f"\nLangSmith Project: [bold]{settings.LANGSMITH_PROJECT}[/bold]")
+        for label, rid in [("SUCCESS", ok_run_id), ("FAILED", fail_run_id)]:
+            try:
+                url = client.read_run(rid).url
+                console.print(f"  {label}: {url}")
+            except Exception:
+                console.print(f"  {label}: run_id={rid} (view in LangSmith project '{settings.LANGSMITH_PROJECT}')")
+    except Exception as exc:
+        console.print(f"[yellow]Note checking LangSmith URLs: {exc}[/yellow]")
+    return 0
+
+
+def _cmd_mermaid(_args: argparse.Namespace) -> int:
+    graph = build_workflow()
+    print(graph.get_graph().draw_mermaid())
+    return 0
+
+
+def _cmd_simulate(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    visit_date = settings.target_schedule_date
+    configure_langsmith(settings)
+    llm = get_chat_model(settings) if args.use_llm else None
+    retriever = _load_retriever(settings)
+    schedule_store, log_store = _make_stores(args.live, visit_date)
+    visit = schedule_store.fetch_visit_by_id(args.visit_id)
+    if not visit:
+        console.print(f"[red]Visit {args.visit_id} not found.[/red]")
+        return 1
+
+    console.print(f"[bold]Calling {visit.get('customer_name')} ({visit['visit_id']} - {visit['appliance_type']})[/bold]")
+    console.print("Agent: Press 1 to confirm tomorrow's visit, 2 to cancel, 3 to reschedule.")
+    dtmf = input("Your keypad / reply (blank for no answer): ").strip()
+    dtmf_inputs: list[str | None] = [dtmf if dtmf else None]
+    free_text: str | None = None
+    if dtmf in {"1", "3"}:
+        free_text = input("Follow-up (problem, landmark, slot — Hindi/English/Hinglish): ").strip() or None
+
+    graph = build_workflow(
+        schedule_store=schedule_store,
+        log_store=log_store,
+        rag_retriever=retriever,
+        llm=llm,
+    )
+    out = graph.invoke(
+        _initial_state_from_visit(
+            visit,
+            run_id=f"sim-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+            test_case_id="INTERACTIVE",
+            dtmf_inputs=dtmf_inputs,
+            free_text_reply=free_text,
+        )
+    )
+    console.print_json(data={"extracted_details": out.get("extracted_details"), "rag_lookups": out.get("rag_lookups"), "decision": out.get("decision"), "waitlist_promotion": out.get("waitlist_promotion")})
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="shramii",
+        description="Shramii AI Repair Visit Coordinator CLI.",
+    )
+    parser.add_argument(
+        "--check-contract",
+        action="store_true",
+        help="Validate configuration and contract schema imports.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_cases = sub.add_parser("run-cases", help="Run all 8 mandatory test cases.")
+    p_cases.add_argument("--live", action="store_true", help="Persist to live PostgreSQL + MongoDB.")
+    p_cases.add_argument("--use-llm", action="store_true", help="Use Groq LLM for extraction & RAG.")
+    p_cases.add_argument("--include-happy", action="store_true", help="Also run English & Hindi happy-path visits (total 10).")
+    p_cases.add_argument("--json-out", type=str, default=None, help="Optional path to export JSON results.")
+    p_cases.set_defaults(func=_cmd_run_cases)
+
+    p_traces = sub.add_parser("demo-traces", help="Send 1 successful and 1 failed trace to LangSmith.")
+    p_traces.set_defaults(func=_cmd_demo_traces)
+
+    p_mermaid = sub.add_parser("mermaid", help="Print the compiled LangGraph Mermaid diagram.")
+    p_mermaid.set_defaults(func=_cmd_mermaid)
+
+    p_sim = sub.add_parser("simulate", help="Interactive text simulation for one visit.")
+    p_sim.add_argument("--visit-id", default="VISIT-009")
+    p_sim.add_argument("--live", action="store_true")
+    p_sim.add_argument("--use-llm", action="store_true")
+    p_sim.set_defaults(func=_cmd_simulate)
+
+    args = parser.parse_args(argv)
+    if args.check_contract:
+        settings = get_settings()
+        slots = [slot.value for slot in SlotCode]
+        print(
+            f"Contract OK | model={settings.GROQ_MODEL} | "
+            f"schedule_date={settings.target_schedule_date} | slots={slots}"
+        )
+        return 0
+    if hasattr(args, "func"):
+        return int(args.func(args))
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

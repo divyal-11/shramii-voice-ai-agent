@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Secrets & local environment
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+
+# Vector / embedding / RAG local caches
+.cache/
+data/index/
+*.faiss
+*.pkl
+hf_cache/
+
+# Logs & temporary outputs
+logs/
+*.log
+tmp/
+temp/
+output/recordings/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
