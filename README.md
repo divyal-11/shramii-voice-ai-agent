@@ -99,6 +99,17 @@ Live outputs are exported to [docs/test_case_results.json](docs/test_case_result
 
 ---
 
+## LangSmith Traces (Public Share Links)
+
+Project: `shramii-voice-agent`
+
+| Trace | Status | Run ID | Public Share URL |
+|---|---|---|---|
+| **Successful trace** (Hindi confirm `HP-HI` through Groq + LangGraph) | `success` | `9458cf47-c7bd-4195-b4ee-f7dbaf6c01c1` | https://aws.smith.langchain.com/public/1233a4f6-eda9-46ca-b1b8-362a170d7aac/r |
+| **Failed trace** (controlled Groq `model_not_found` error) | `error` | `f5e3f5c3-1461-4011-881a-8e42fd0a3e61` | https://aws.smith.langchain.com/public/6331023a-d892-43b2-a3f8-3ac37b00ce9d/r |
+
+---
+
 ## Project Structure & Documentation
 
 - [docs/CONTRACT.md](docs/CONTRACT.md) — shared DB, enum, slot-code, env-var, JSON, and FAQ contract
