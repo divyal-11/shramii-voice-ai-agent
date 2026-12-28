@@ -1,35 +1,80 @@
-# Demo Video Script (3 min) & 20-Minute Review Cheat Sheet
+# Shramii | Three-minute demo and technical review
 
-## 3-Minute Demo Video Script
+**Recording plan** · Eight scenes · About 330 spoken words · Aim for 115–120 words per minute, with short pauses for screen changes.
 
-| Time | What to Show | What to Say |
-|---|---|---|
-| **0:00 – 0:25** | Open [docs/flow_diagram.md](flow_diagram.md) | Problem: 10 visits tomorrow, 3 techs, 4 waitlisted. Show the 3-agent LangGraph flow (`Calling → Detail → RAG → Decision → Human Handoff / DB`). |
-| **0:25 – 1:15** | Run `.\.venv\Scripts\shramii.exe run-cases --live --reset-db --use-llm --include-happy` | Walk through TC-01 (`7`), TC-02 (no answer), TC-03 (contradiction → cancels & promotes `WL-001`; note this is an intentional business rule — production could also clarify first), TC-04 (`after lunch, maybe` → ambiguous), TC-05 (`MORNING_1` full → alternatives), TC-06 (burning smell → urgent safety alert), TC-07 (unknown repair cost → RAG abstains), TC-08 (DND persisted), plus Hindi confirm (`HP-HI`). |
-| **1:15 – 1:55** | Run Postgres `queries.sql` query 1 + uncomment duplicate-insert error; run Mongo `queries.js` (filter by latest `run_id` if multiple runs exist) | Show tomorrow's schedule ordered by technician + Postgres rejecting double-booking (`UniqueViolation`). Note `--reset-db` resets Postgres only; MongoDB preserves full audit history across runs. Show one MongoDB `call_sessions` document + `{ requires_human: true }` query. |
-| **1:55 – 2:25** | Open LangSmith UI (`shramii-voice-agent`) | Show **1 successful trace** (Hindi happy path through Groq) and **1 failed trace** (controlled error captured cleanly with traceback). |
-| **2:25 – 2:45** | Open [docs/integration_design.pdf](integration_design.pdf) & [data/finetuning_samples.jsonl](../data/finetuning_samples.jsonl) | Highlight APIs, signed webhooks, atomic DB transactions, DLQ/retry failure handling, and the 10 Hindi/English/Hinglish fine-tuning samples. |
-| **2:45 – 3:00** | Close on `pytest -v` output (**`63 passed`**) | Summarize reliability: LLM for language understanding, deterministic guardrails + atomic Postgres unique constraints (with waitlist savepoint) for safety & correctness. |
+## Before recording
 
----
+1. Use the [README setup](../README.md#run-with-databases-groq-and-langsmith) and a dedicated mock database. Keep credentials and the contents of `.env` off screen.
+2. Capture the batch and test commands below in advance. The first command **clears and reseeds PostgreSQL demo tables**. MongoDB keeps previous sessions. Save the terminal output and note the batch `run_id`. Cut the wait for model responses from the video.
+3. Open the [flow diagram](flow_diagram.md), [saved results](test_case_results.md), [PostgreSQL schema](../db/postgres/schema.sql) and [README database queries](../README.md#database-evidence). Run both database examples. Keep the SQL result and MongoDB documents open. Use the same batch throughout.
+4. Open the [successful trace](https://aws.smith.langchain.com/public/1233a4f6-eda9-46ca-b1b8-362a170d7aac/r), [failed trace](https://aws.smith.langchain.com/public/6331023a-d892-43b2-a3f8-3ac37b00ce9d/r), [integration PDF](integration_design.pdf) and [training data](../data/finetuning_samples.jsonl) in separate tabs. Zoom in on the fields you will point to.
 
-## 20-Minute Technical Review Cheat Sheet
+```powershell
+.\.venv\Scripts\shramii.exe run-cases --live --reset-db --use-llm --include-happy --json-out demo-results.json
+.\.venv\Scripts\python.exe -m pytest -o addopts="" -q
+```
 
-1. **Why not use an LLM for everything?**
-   - Calling menu (`1/2/3`) and scheduling rules (slot capacity, priority waitlist, DND, safety escalation) must be **100% predictable and auditable**. We use Groq (`openai/gpt-oss-120b`) only where language flexibility matters: extracting Hindi/English/Hinglish text into strict Pydantic JSON and grounding FAQ answers.
-2. **How do you stop hallucinations (safety, vague time, pricing)?**
-   - **Three layers:** (a) Pydantic schema validators (`slot_is_ambiguous=true` forbids setting `preferred_slot_code`), (b) deterministic regex/policy guardrails layered *after* the LLM in `detail_agent.py`, and (c) RAG abstention guardrail in `faq_rag.py` for exact repair quotes (since FAQ only has inspection fees).
-3. **Why PostgreSQL AND MongoDB?**
-   - Relational scheduling state needs **atomic transactions** (`apply_workflow_outcome_atomic` with savepoint for waitlist backfill), FKs, and a **partial unique index** on `(technician_id, visit_date, slot_code)` so double-booking is physically impossible. Transcripts & nested agent decision logs vary per conversation and query naturally as MongoDB documents (`{ requires_human: true }`).
-4. **How do you handle LLM failures or simultaneous DND + emergency?**
-   - In normal runs (`strict_llm=False`), `detail_agent` performs a bounded retry, then **fails safe** to `human_handoff (llm_failure)` while preserving the transcript and `call_responses` row (and still running deterministic safety/DND checks). If a customer says *"Do not call me again. Burning smell!"*, **both** happen: DND is persisted to suppress automated calls AND the case escalates urgently as `safety_hazard`.
-5. **What about TC-03 (pressing 1 then saying "Actually, I will not be home")?**
-   - Our rule overrides confirmation → `cancelled` to avoid sending a technician to an empty home, and promotes the highest-priority eligible waitlist customer (`WL-001`). In a stricter business policy, ambiguous unavailability phrasing can instead trigger a confirmation question or human check; explicit `"please reschedule"` is already routed to reschedule/slot clarification.
-4. **Why LangGraph instead of a plain Python function?**
-   - Typed shared state (`CallGraphState`), explicit conditional routing (safety hazards skip RAG, retries skip detail extraction, escalations route through `human_handoff`), native LangSmith node-level tracing, and Mermaid graph export.
-5. **Why `openai/gpt-oss-120b` instead of Llama 3.3?**
-   - Live API check showed `llama-3.3-70b-versatile` was unavailable on this Groq account; `openai/gpt-oss-120b` handled Hindi Devanagari extraction including landmarks accurately.
-6. **What is `is_current` on `final_schedule`?**
-   - Lets us keep historical schedule runs for auditing while still enforcing the global unique active slot constraint (`WHERE is_current = TRUE AND schedule_status IN ('confirmed', 'rescheduled', 'waitlist_assigned')`).
-7. **How would real telephony plug in?**
-   - Replace `dtmf_inputs`/`free_text_reply` with Twilio/Exotel signed webhooks (`call.dtmf`, `call.recording_transcript`, `call.no_answer`) and push final outcomes via idempotent REST callbacks — zero changes to the agent brain!
+The script follows the [recorded batch](test_case_results.json). If a fresh model run differs, use the result visible on your screen. Read only the quoted paragraphs.
+
+## Narration and screen cues
+
+### 0:00–0:17 · The problem
+
+**Show** the README title, then the three agents in the diagram.
+
+> Hi, I’m Divyal. A technician can lose hours travelling to a home where nobody’s available. I built Shramii to confirm tomorrow’s repair visits and fill cancelled appointments. This demo uses ten mock bookings, three technicians and four waiting customers.
+
+### 0:17–0:38 · The call
+
+**Show** the batch command, then its completed table. Point to TC-01, TC-02 and TC-08.
+
+> I’m simulating phone calls with text. Customers press one to confirm, two to cancel or three to reschedule. LangGraph uses that response to choose the next step. Here you can see a wrong key, an unanswered call and a request to stop future calls.
+
+### 0:38–1:03 · Hindi input to JSON
+
+**Show** the MongoDB `HP-HI` session for `VISIT-010`. Expand `transcript`, then `extracted_details` and `decision`.
+
+> Let’s follow one call. This customer says, “मेरा फ्रिज का दरवाज़ा ठीक से बंद नहीं होता.” Their fridge door won’t close properly. They also give a landmark and ask for four to six in the evening. LangChain sends the reply to Groq, and Pydantic validates the extracted fields. The scheduler checks availability and confirms technician three.
+
+### 1:03–1:27 · A customer changes their mind
+
+**Show** TC-03 and TC-03+WL in the results table. Then point to `ux_final_schedule_tech_slot_active` in the SQL schema.
+
+> Here, the customer presses one, then says they won’t be home. For this demo, I treat that as a cancellation. The first eligible waiting customer, W L zero zero one, gets the opening. PostgreSQL enforces a unique combination of technician, date and time slot for active assignments.
+
+### 1:27–1:48 · The resulting schedule
+
+**Show** the SQL query and its output. Point to `TECH-03` in the morning and evening. Then show TC-04 and TC-05.
+
+> This query lists tomorrow’s work in time order for each technician. Technician three now has the waiting customer in the morning and the fridge repair in the evening. A vague time goes to a coordinator, and a full slot produces alternatives for review.
+
+### 1:48–2:13 · When a human takes over
+
+**Show** the [price list](../data/faq_and_prices.md), then the MongoDB `requires_human` query and results. Highlight `unknown_pricing` and `safety_hazard`.
+
+> Suppose a customer asks what the repair will cost. The agent searches the FAQ and price list. We know an AC inspection costs 399 rupees, but the final repair price depends on the diagnosis. The agent passes that question to a person. This MongoDB query also shows a burning smell flagged for urgent review.
+
+### 2:13–2:36 · Debugging with LangSmith
+
+**Show** the Hindi confirmation trace. Switch to the failed trace and highlight the model error.
+
+> In LangSmith, I can follow the successful Hindi call through the graph and inspect what the model returned. For the second trace, I deliberately used an invalid model ID so you can see exactly where the call failed. In normal operation, persistent extraction failures go to human review.
+
+### 2:36–3:00 · Integration and proof
+
+**Show** the PDF diagram, one JSONL example and the passing test summary. Hold the last frame for two seconds.
+
+> This one-page design shows how a booking platform could send visits through an API and receive call events through webhooks. I also prepared ten labelled examples for structured extraction. All sixty-three automated tests passed. The key design choice is that the model interprets customer language, while scheduling rules and database constraints control the booking.
+
+## Technical review notes
+
+| Likely question | Point to explain |
+|---|---|
+| Why use LangGraph? | One shared state carries the keypad choice, later intent, extracted fields and decision. A cancellation can skip detail collection. A customer question can trigger retrieval. |
+| Why two databases? | PostgreSQL updates related booking records in one transaction. MongoDB stores variable-length conversations and nested audit data. The stores share IDs but have separate commits. |
+| What happens if two customers want the same slot? | Availability is checked before booking. An active-slot unique index catches a race. A failed waitlist promotion rolls back to a savepoint so the original cancellation can still commit. |
+| How does retrieval work? | BM25 ranks sections of the local FAQ. Optional multilingual embeddings add semantic similarity. With Groq enabled, retrieved passages provide the context for the answer. |
+| Does valid JSON prove that the answer is correct? | Pydantic checks structure and field consistency. The application also checks ambiguity, opt-outs, hazards and live availability. |
+| Why cancel in TC-03? | It is a stated demo policy. A production team could require a clarification before releasing the appointment. An explicit rescheduling request takes a different route. |
+| What if an opt-out and a hazard occur together? | Save the opt-out and create an urgent internal handoff. Future automated calls are suppressed. |
+| What remains simulated? | Keypad input, speech, SMS and operational handoff. The phone provider and external support integration are proposed in the PDF. |
