@@ -1,6 +1,6 @@
-# Shramii AI Repair Visit Coordinator
+# Voice AI Agent: Repair Visit Coordinator
 
-Shramii is a multi-agent AI repair visit coordinator that automates confirmation calls for tomorrow's home appliance repair visits (**10 booked visits, 3 technicians, 4 waiting-list customers** — mock data only), collects repair details in Hindi, English, or Hinglish, builds a conflict-free technician schedule, answers basic FAQs via RAG, and escalates urgent, unclear, or unsupported cases to human operators.
+A multi-agent AI repair visit coordinator built for the **Shramii AI/ML Intern Assignment**. It automates confirmation calls for tomorrow's home appliance repair visits (**10 booked visits, 3 technicians, 4 waiting-list customers** — mock data only), collects repair details in Hindi, English, or Hinglish, builds a conflict-free technician schedule, answers basic FAQs via RAG, and escalates urgent, unclear, or unsupported cases to human operators.
 
 **Problem:** Technicians lose time traveling to locked or unready homes when appointments are not confirmed the day before.  
 **Solution:** A stateful LangGraph workflow combines deterministic telephony/scheduling rules with LangChain + Groq (`openai/gpt-oss-120b`) structured extraction, bilingual FAQ retrieval, atomic PostgreSQL scheduling locks, MongoDB conversation logs, and LangSmith tracing.
